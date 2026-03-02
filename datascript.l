@@ -1,54 +1,72 @@
 %{
-#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "datascript.tab.h"
+
+static char* strip_quotes(const char* text)
+{
+    size_t len = strlen(text);
+    if (len >= 2) {
+        char* s = (char*)malloc(len - 1);
+        if (!s) return NULL;
+        memcpy(s, text + 1, len - 2);
+        s[len - 2] = '\0';
+        return s;
+    }
+    return strdup(text);
+}
 %}
 
-/* Tell flex we will handle yywrap ourselves */
-%option noyywrap
+%option noyywrap yylineno caseless
+
+ID      [a-zA-Z_][a-zA-Z0-9_]*
+NUM     [0-9]+(\.[0-9]+)?
+STR     \'([^\'\\\n]|(\\.))*\'|\"([^\"\\\n]|(\\.))*\"
 
 %%
 
-"LOAD"       { printf("Keyword: LOAD\n"); }
-"FILE"       { printf("Keyword: FILE\n"); }
-"AS"         { printf("Keyword: AS\n"); }
-"SHOW"       { printf("Keyword: SHOW\n"); }
-"ROWS"       { printf("Keyword: ROWS\n"); }
-"WHERE"      { printf("Keyword: WHERE\n"); }
-"CHOOSE"     { printf("Keyword: CHOOSE\n"); }
-"COLUMNS"    { printf("Keyword: COLUMNS\n"); }
-"GROUP"      { printf("Keyword: GROUP\n"); }
-"BY"         { printf("Keyword: BY\n"); }
-"SUM"        { printf("Keyword: SUM\n"); }
-"ORDER"      { printf("Keyword: ORDER\n"); }
-"DESC"       { printf("Keyword: DESC\n"); }
-"FIRST"      { printf("Keyword: FIRST\n"); }
-"LAST"       { printf("Keyword: LAST\n"); }
-"SUMMARIZE"  { printf("Keyword: SUMMARIZE\n"); }
-"RENAME"     { printf("Keyword: RENAME\n"); }
-"COLUMN"     { printf("Keyword: COLUMN\n"); }
-"REMOVE"     { printf("Keyword: REMOVE\n"); }
-"TO"         { printf("Keyword: TO\n"); }
+[ \t\r]+            ;
+\#[^\n]*             ;
+\n                  { return NEWLINE; }
 
-">="         { printf("Operator: >=\n"); }
-"<="         { printf("Operator: <=\n"); }
-"!="         { printf("Operator: !=\n"); }
-">"          { printf("Operator: >\n"); }
-"<"          { printf("Operator: <\n"); }
-"="          { printf("Operator: =\n"); }
+"LOAD"              { return LOAD; }
+"FILE"              { return FILE_KW; }
+"AS"                { return AS; }
+"SHOW"              { return SHOW; }
+"ROWS"              { return ROWS; }
+"WHERE"             { return WHERE; }
+"CHOOSE"            { return CHOOSE; }
+"COLUMNS"           { return COLUMNS; }
+"GROUP"             { return GROUP; }
+"BY"                { return BY; }
+"SUM"               { return SUM; }
+"ORDER"             { return ORDER; }
+"DESC"              { return DESC; }
+"FIRST"             { return FIRST; }
+"LAST"              { return LAST; }
+"TABLE"             { return TABLE_KW; }
+"SUMMARIZE"         { return SUMMARIZE; }
+"RENAME"            { return RENAME; }
+"COLUMN"            { return COLUMN; }
+"REMOVE"            { return REMOVE; }
+"SAVE"              { return SAVE; }
+"TO"                { return TO; }
 
-[0-9]+(\.[0-9]+)?   { printf("Number: %s\n", yytext); }
+">="                { return GE; }
+"<="                { return LE; }
+"!="                { return NE; }
+"=="                { return EQEQ; }
+">"                 { return GT; }
+"<"                 { return LT; }
+"="                 { return ASSIGN; }
+","                 { return COMMA; }
+"."                 { return DOT; }
 
-[a-zA-Z_][a-zA-Z0-9_]*   { printf("Identifier: %s\n", yytext); }
+{NUM}               { yylval.str = strdup(yytext); return NUMBER; }
+{STR}               { yylval.str = strip_quotes(yytext); return STRING; }
+{ID}                { yylval.str = strdup(yytext); return IDENTIFIER; }
 
-\'[^\']*\'      { printf("String: %s\n", yytext); }
-
-[ \t\n]+        { /* Ignore whitespace */ }
-
-.               { printf("Unknown token: %s\n", yytext); }
+.                   { return INVALID; }
 
 %%
-
-int main() {
-    printf("Enter your DataScript command:\n");
-    yylex();
-    return 0;
-}
