@@ -12,7 +12,7 @@ extern int yylineno;
 #define MAX_DF 128
 #define MAX_COLS 256
 
-typedef struct {
+typedef struct ColList {
     char* items[MAX_COLS];
     int count;
 } ColList;
@@ -156,6 +156,10 @@ static const char* py_op(const char* op)
     return op;
 }
 %}
+
+%code requires {
+typedef struct ColList ColList;
+}
 
 %union {
     char* str;
