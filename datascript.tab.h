@@ -32,17 +32,6 @@
    This special exception was added by the Free Software Foundation in
    version 2.2 of Bison.  */
 
-/* "%code requires" blocks.  */
-
-/* Line 1676 of yacc.c  */
-#line 160 "datascript.y"
-
-typedef struct ColList ColList;
-
-
-
-/* Line 1676 of yacc.c  */
-#line 46 "datascript.tab.h"
 
 /* Tokens.  */
 #ifndef YYTOKENTYPE
@@ -62,30 +51,49 @@ typedef struct ColList ColList;
      GROUP = 267,
      BY = 268,
      SUM = 269,
-     ORDER = 270,
-     DESC = 271,
-     FIRST = 272,
-     LAST = 273,
-     SUMMARIZE = 274,
-     RENAME = 275,
-     COLUMN = 276,
-     REMOVE = 277,
-     SAVE = 278,
-     TO = 279,
-     GE = 280,
-     LE = 281,
-     NE = 282,
-     EQEQ = 283,
-     GT = 284,
-     LT = 285,
-     ASSIGN = 286,
-     COMMA = 287,
-     DOT = 288,
-     NEWLINE = 289,
-     INVALID = 290,
-     IDENTIFIER = 291,
-     STRING = 292,
-     NUMBER = 293
+     COUNT = 270,
+     AVG = 271,
+     MIN_KW = 272,
+     MAX_KW = 273,
+     ORDER = 274,
+     DESC = 275,
+     FIRST = 276,
+     LAST = 277,
+     SUMMARIZE = 278,
+     RENAME = 279,
+     COLUMN = 280,
+     REMOVE = 281,
+     SAVE = 282,
+     TO = 283,
+     JOIN = 284,
+     WITH = 285,
+     ON = 286,
+     LIMIT = 287,
+     OFFSET = 288,
+     COMPUTE = 289,
+     AND = 290,
+     OR = 291,
+     NOT = 292,
+     GE = 293,
+     LE = 294,
+     NE = 295,
+     EQEQ = 296,
+     GT = 297,
+     LT = 298,
+     ASSIGN = 299,
+     COMMA = 300,
+     DOT = 301,
+     LPAREN = 302,
+     RPAREN = 303,
+     PLUS = 304,
+     MINUS = 305,
+     STAR = 306,
+     SLASH = 307,
+     NEWLINE = 308,
+     INVALID = 309,
+     IDENTIFIER = 310,
+     STRING = 311,
+     NUMBER = 312
    };
 #endif
 
@@ -96,15 +104,18 @@ typedef union YYSTYPE
 {
 
 /* Line 1676 of yacc.c  */
-#line 164 "datascript.y"
+#line 1215 "datascript.y"
 
     char* str;
-    ColList* cols;
+    StrList* slist;
+    OrderSpecList* olist;
+    Expr* expr;
+    Stmt* stmt;
 
 
 
 /* Line 1676 of yacc.c  */
-#line 108 "datascript.tab.h"
+#line 119 "datascript.tab.h"
 } YYSTYPE;
 # define YYSTYPE_IS_TRIVIAL 1
 # define yystype YYSTYPE /* obsolescent; will be withdrawn */

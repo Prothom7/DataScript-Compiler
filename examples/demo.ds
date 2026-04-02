@@ -1,0 +1,10 @@
+LOAD FILE "sales.csv" AS s
+SHOW ROWS WHERE s.region == "East" AND s.amount >= 100
+CHOOSE COLUMNS s region,amount
+GROUP BY s BY region SUM amount
+ORDER BY s BY region DESC, amount
+COMPUTE s discounted = s.amount * 0.9
+LIMIT s 5
+OFFSET s 2
+SUMMARIZE s
+SAVE TO FILE s "out.csv"

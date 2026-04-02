@@ -73,31 +73,573 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+
+typedef struct StrList StrList;
+typedef struct OrderSpecList OrderSpecList;
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
 
 int yylex();
 void yyerror(const char *s);
 extern FILE* yyin;
-
 extern int yylineno;
+extern int yycolumn;
 
 #define MAX_DF 128
 #define MAX_COLS 256
+#define MAX_STMTS 1024
 
-typedef struct ColList {
-    char* items[MAX_COLS];
-    int count;
-} ColList;
+typedef enum {
+    COLTYPE_UNKNOWN = 0,
+    COLTYPE_NUMBER,
+    COLTYPE_STRING
+} ColType;
 
 typedef struct {
     char name[64];
     char source_file[256];
     char columns[MAX_COLS][64];
+    ColType col_types[MAX_COLS];
     int col_count;
 } DataFrameInfo;
 
+struct StrList {
+    char* items[MAX_COLS];
+    int count;
+};
+
+typedef struct {
+    char* column;
+    int descending;
+} OrderSpec;
+
+struct OrderSpecList {
+    OrderSpec items[MAX_COLS];
+    int count;
+};
+
+typedef enum {
+    EXPR_COMPARE = 1,
+    EXPR_AND,
+    EXPR_OR,
+    EXPR_NOT
+} ExprKind;
+
+struct Expr {
+    ExprKind kind;
+    union {
+        struct {
+            char* table;
+            char* column;
+            char* op;
+            char* value;
+            int is_string;
+        } cmp;
+        struct {
+            Expr* left;
+            Expr* right;
+        } bin;
+        Expr* unary;
+    } as;
+};
+
+typedef enum {
+    STMT_LOAD = 1,
+    STMT_SHOW_FILTER,
+    STMT_CHOOSE,
+    STMT_GROUP,
+    STMT_ORDER,
+    STMT_SHOW_TABLE,
+    STMT_SHOW_FIRST,
+    STMT_SHOW_LAST,
+    STMT_SUMMARIZE,
+    STMT_RENAME,
+    STMT_REMOVE,
+    STMT_SAVE,
+    STMT_JOIN,
+    STMT_LIMIT,
+    STMT_OFFSET,
+    STMT_COMPUTE
+} StmtKind;
+
+struct Stmt {
+    StmtKind kind;
+    union {
+        struct {
+            char* table;
+            char* file;
+        } load;
+        struct {
+            Expr* where;
+        } show_filter;
+        struct {
+            char* table;
+            StrList* cols;
+        } choose;
+        struct {
+            char* table;
+            StrList* keys;
+            char* agg;
+            char* value_col;
+        } group;
+        struct {
+            char* table;
+            OrderSpecList* specs;
+        } order;
+        struct {
+            char* table;
+        } show_table;
+        struct {
+            char* table;
+            int n;
+        } show_n;
+        struct {
+            char* table;
+        } summarize;
+        struct {
+            char* table;
+            char* old_name;
+            char* new_name;
+        } rename;
+        struct {
+            char* table;
+            char* column;
+        } remove;
+        struct {
+            char* table;
+            char* file;
+        } save;
+        struct {
+            char* left_table;
+            char* right_table;
+            char* left_on_table;
+            char* left_on_col;
+            char* right_on_table;
+            char* right_on_col;
+            char* out_table;
+        } join;
+        struct {
+            char* table;
+            int n;
+        } limit_or_offset;
+        struct {
+            char* table;
+            char* new_col;
+            char* src_table;
+            char* src_col;
+            char* op;
+            char* number;
+        } compute;
+    } as;
+};
+
 static DataFrameInfo tables[MAX_DF];
 static int table_count = 0;
+static Stmt* stmts[MAX_STMTS];
+static int stmt_count = 0;
 static FILE* pyout = NULL;
+static int flag_emit_ast = 0;
+static int flag_emit_ir = 0;
+static int flag_check_only = 0;
+static int opt_level = 0;
+
+static void fatal_error(const char* fmt, ...)
+{
+    va_list args;
+    fprintf(stderr, "Error (line %d, col %d): ", yylineno, yycolumn);
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fprintf(stderr, "\n");
+    exit(1);
+}
+
+static char* xstrdup(const char* s)
+{
+    char* out = strdup(s);
+    if (!out) {
+        fatal_error("Out of memory");
+    }
+    return out;
+}
+
+static char* xasprintf(const char* fmt, ...)
+{
+    va_list args;
+    va_list args_copy;
+    int size;
+    char* out;
+
+    va_start(args, fmt);
+    va_copy(args_copy, args);
+    size = vsnprintf(NULL, 0, fmt, args_copy);
+    va_end(args_copy);
+    if (size < 0) {
+        va_end(args);
+        fatal_error("Formatting failure");
+    }
+
+    out = (char*)malloc((size_t)size + 1);
+    if (!out) {
+        va_end(args);
+        fatal_error("Out of memory");
+    }
+    vsnprintf(out, (size_t)size + 1, fmt, args);
+    va_end(args);
+    return out;
+}
+
+static StrList* make_str_list(const char* first)
+{
+    StrList* list = (StrList*)malloc(sizeof(StrList));
+    if (!list) fatal_error("Out of memory");
+    list->count = 0;
+    list->items[list->count++] = xstrdup(first);
+    return list;
+}
+
+static StrList* append_str_list(StrList* list, const char* value)
+{
+    if (list->count >= MAX_COLS) {
+        fatal_error("Too many list items");
+    }
+    list->items[list->count++] = xstrdup(value);
+    return list;
+}
+
+static void free_str_list(StrList* list)
+{
+    int i;
+    if (!list) return;
+    for (i = 0; i < list->count; i++) {
+        free(list->items[i]);
+    }
+    free(list);
+}
+
+static OrderSpecList* make_order_spec_list(const char* column, int descending)
+{
+    OrderSpecList* list = (OrderSpecList*)malloc(sizeof(OrderSpecList));
+    if (!list) fatal_error("Out of memory");
+    list->count = 0;
+    list->items[list->count].column = xstrdup(column);
+    list->items[list->count].descending = descending;
+    list->count++;
+    return list;
+}
+
+static OrderSpecList* append_order_spec(OrderSpecList* list, const char* column, int descending)
+{
+    if (list->count >= MAX_COLS) {
+        fatal_error("Too many order-by columns");
+    }
+    list->items[list->count].column = xstrdup(column);
+    list->items[list->count].descending = descending;
+    list->count++;
+    return list;
+}
+
+static void free_order_spec_list(OrderSpecList* list)
+{
+    int i;
+    if (!list) return;
+    for (i = 0; i < list->count; i++) {
+        free(list->items[i].column);
+    }
+    free(list);
+}
+
+static Expr* make_expr_compare(const char* table, const char* column, const char* op, const char* value, int is_string)
+{
+    Expr* e = (Expr*)malloc(sizeof(Expr));
+    if (!e) fatal_error("Out of memory");
+    e->kind = EXPR_COMPARE;
+    e->as.cmp.table = xstrdup(table);
+    e->as.cmp.column = xstrdup(column);
+    e->as.cmp.op = xstrdup(op);
+    e->as.cmp.value = xstrdup(value);
+    e->as.cmp.is_string = is_string;
+    return e;
+}
+
+static Expr* make_expr_bin(ExprKind kind, Expr* left, Expr* right)
+{
+    Expr* e = (Expr*)malloc(sizeof(Expr));
+    if (!e) fatal_error("Out of memory");
+    e->kind = kind;
+    e->as.bin.left = left;
+    e->as.bin.right = right;
+    return e;
+}
+
+static Expr* make_expr_not(Expr* child)
+{
+    Expr* e = (Expr*)malloc(sizeof(Expr));
+    if (!e) fatal_error("Out of memory");
+    e->kind = EXPR_NOT;
+    e->as.unary = child;
+    return e;
+}
+
+static void free_expr(Expr* e)
+{
+    if (!e) return;
+    switch (e->kind) {
+        case EXPR_COMPARE:
+            free(e->as.cmp.table);
+            free(e->as.cmp.column);
+            free(e->as.cmp.op);
+            free(e->as.cmp.value);
+            break;
+        case EXPR_AND:
+        case EXPR_OR:
+            free_expr(e->as.bin.left);
+            free_expr(e->as.bin.right);
+            break;
+        case EXPR_NOT:
+            free_expr(e->as.unary);
+            break;
+        default:
+            break;
+    }
+    free(e);
+}
+
+static Stmt* new_stmt(StmtKind kind)
+{
+    Stmt* s = (Stmt*)calloc(1, sizeof(Stmt));
+    if (!s) fatal_error("Out of memory");
+    s->kind = kind;
+    return s;
+}
+
+static Stmt* make_stmt_load(const char* table, const char* file)
+{
+    Stmt* s = new_stmt(STMT_LOAD);
+    s->as.load.table = xstrdup(table);
+    s->as.load.file = xstrdup(file);
+    return s;
+}
+
+static Stmt* make_stmt_show_filter(Expr* where)
+{
+    Stmt* s = new_stmt(STMT_SHOW_FILTER);
+    s->as.show_filter.where = where;
+    return s;
+}
+
+static Stmt* make_stmt_choose(const char* table, StrList* cols)
+{
+    Stmt* s = new_stmt(STMT_CHOOSE);
+    s->as.choose.table = xstrdup(table);
+    s->as.choose.cols = cols;
+    return s;
+}
+
+static Stmt* make_stmt_group(const char* table, StrList* keys, const char* agg, const char* value_col)
+{
+    Stmt* s = new_stmt(STMT_GROUP);
+    s->as.group.table = xstrdup(table);
+    s->as.group.keys = keys;
+    s->as.group.agg = xstrdup(agg);
+    s->as.group.value_col = xstrdup(value_col);
+    return s;
+}
+
+static Stmt* make_stmt_order(const char* table, OrderSpecList* specs)
+{
+    Stmt* s = new_stmt(STMT_ORDER);
+    s->as.order.table = xstrdup(table);
+    s->as.order.specs = specs;
+    return s;
+}
+
+static Stmt* make_stmt_show_table(const char* table)
+{
+    Stmt* s = new_stmt(STMT_SHOW_TABLE);
+    s->as.show_table.table = xstrdup(table);
+    return s;
+}
+
+static Stmt* make_stmt_show_first(const char* table, int n)
+{
+    Stmt* s = new_stmt(STMT_SHOW_FIRST);
+    s->as.show_n.table = xstrdup(table);
+    s->as.show_n.n = n;
+    return s;
+}
+
+static Stmt* make_stmt_show_last(const char* table, int n)
+{
+    Stmt* s = new_stmt(STMT_SHOW_LAST);
+    s->as.show_n.table = xstrdup(table);
+    s->as.show_n.n = n;
+    return s;
+}
+
+static Stmt* make_stmt_summarize(const char* table)
+{
+    Stmt* s = new_stmt(STMT_SUMMARIZE);
+    s->as.summarize.table = xstrdup(table);
+    return s;
+}
+
+static Stmt* make_stmt_rename(const char* table, const char* old_name, const char* new_name)
+{
+    Stmt* s = new_stmt(STMT_RENAME);
+    s->as.rename.table = xstrdup(table);
+    s->as.rename.old_name = xstrdup(old_name);
+    s->as.rename.new_name = xstrdup(new_name);
+    return s;
+}
+
+static Stmt* make_stmt_remove(const char* table, const char* column)
+{
+    Stmt* s = new_stmt(STMT_REMOVE);
+    s->as.remove.table = xstrdup(table);
+    s->as.remove.column = xstrdup(column);
+    return s;
+}
+
+static Stmt* make_stmt_save(const char* table, const char* file)
+{
+    Stmt* s = new_stmt(STMT_SAVE);
+    s->as.save.table = xstrdup(table);
+    s->as.save.file = xstrdup(file);
+    return s;
+}
+
+static Stmt* make_stmt_join(
+    const char* left_table,
+    const char* right_table,
+    const char* left_on_table,
+    const char* left_on_col,
+    const char* right_on_table,
+    const char* right_on_col,
+    const char* out_table)
+{
+    Stmt* s = new_stmt(STMT_JOIN);
+    s->as.join.left_table = xstrdup(left_table);
+    s->as.join.right_table = xstrdup(right_table);
+    s->as.join.left_on_table = xstrdup(left_on_table);
+    s->as.join.left_on_col = xstrdup(left_on_col);
+    s->as.join.right_on_table = xstrdup(right_on_table);
+    s->as.join.right_on_col = xstrdup(right_on_col);
+    s->as.join.out_table = xstrdup(out_table);
+    return s;
+}
+
+static Stmt* make_stmt_limit(const char* table, int n)
+{
+    Stmt* s = new_stmt(STMT_LIMIT);
+    s->as.limit_or_offset.table = xstrdup(table);
+    s->as.limit_or_offset.n = n;
+    return s;
+}
+
+static Stmt* make_stmt_offset(const char* table, int n)
+{
+    Stmt* s = new_stmt(STMT_OFFSET);
+    s->as.limit_or_offset.table = xstrdup(table);
+    s->as.limit_or_offset.n = n;
+    return s;
+}
+
+static Stmt* make_stmt_compute(const char* table, const char* new_col, const char* src_table, const char* src_col, const char* op, const char* number)
+{
+    Stmt* s = new_stmt(STMT_COMPUTE);
+    s->as.compute.table = xstrdup(table);
+    s->as.compute.new_col = xstrdup(new_col);
+    s->as.compute.src_table = xstrdup(src_table);
+    s->as.compute.src_col = xstrdup(src_col);
+    s->as.compute.op = xstrdup(op);
+    s->as.compute.number = xstrdup(number);
+    return s;
+}
+
+static void free_stmt(Stmt* s)
+{
+    if (!s) return;
+    switch (s->kind) {
+        case STMT_LOAD:
+            free(s->as.load.table);
+            free(s->as.load.file);
+            break;
+        case STMT_SHOW_FILTER:
+            free_expr(s->as.show_filter.where);
+            break;
+        case STMT_CHOOSE:
+            free(s->as.choose.table);
+            free_str_list(s->as.choose.cols);
+            break;
+        case STMT_GROUP:
+            free(s->as.group.table);
+            free_str_list(s->as.group.keys);
+            free(s->as.group.agg);
+            free(s->as.group.value_col);
+            break;
+        case STMT_ORDER:
+            free(s->as.order.table);
+            free_order_spec_list(s->as.order.specs);
+            break;
+        case STMT_SHOW_TABLE:
+            free(s->as.show_table.table);
+            break;
+        case STMT_SHOW_FIRST:
+        case STMT_SHOW_LAST:
+            free(s->as.show_n.table);
+            break;
+        case STMT_SUMMARIZE:
+            free(s->as.summarize.table);
+            break;
+        case STMT_RENAME:
+            free(s->as.rename.table);
+            free(s->as.rename.old_name);
+            free(s->as.rename.new_name);
+            break;
+        case STMT_REMOVE:
+            free(s->as.remove.table);
+            free(s->as.remove.column);
+            break;
+        case STMT_SAVE:
+            free(s->as.save.table);
+            free(s->as.save.file);
+            break;
+        case STMT_JOIN:
+            free(s->as.join.left_table);
+            free(s->as.join.right_table);
+            free(s->as.join.left_on_table);
+            free(s->as.join.left_on_col);
+            free(s->as.join.right_on_table);
+            free(s->as.join.right_on_col);
+            free(s->as.join.out_table);
+            break;
+        case STMT_LIMIT:
+        case STMT_OFFSET:
+            free(s->as.limit_or_offset.table);
+            break;
+        case STMT_COMPUTE:
+            free(s->as.compute.table);
+            free(s->as.compute.new_col);
+            free(s->as.compute.src_table);
+            free(s->as.compute.src_col);
+            free(s->as.compute.op);
+            free(s->as.compute.number);
+            break;
+        default:
+            break;
+    }
+    free(s);
+}
+
+static void append_stmt(Stmt* s)
+{
+    if (stmt_count >= MAX_STMTS) {
+        fatal_error("Too many statements");
+    }
+    stmts[stmt_count++] = s;
+}
 
 static DataFrameInfo* find_table(const char* name)
 {
@@ -114,8 +656,7 @@ static DataFrameInfo* require_table(const char* name)
 {
     DataFrameInfo* t = find_table(name);
     if (!t) {
-        fprintf(stderr, "Semantic Error (line %d): dataframe '%s' not found\n", yylineno, name);
-        exit(1);
+        fatal_error("Semantic Error: dataframe '%s' not found", name);
     }
     return t;
 }
@@ -123,12 +664,10 @@ static DataFrameInfo* require_table(const char* name)
 static void add_table(const char* name, const char* file)
 {
     if (find_table(name)) {
-        fprintf(stderr, "Semantic Error (line %d): dataframe '%s' already exists\n", yylineno, name);
-        exit(1);
+        fatal_error("Semantic Error: dataframe '%s' already exists", name);
     }
     if (table_count >= MAX_DF) {
-        fprintf(stderr, "Semantic Error: too many dataframes\n");
-        exit(1);
+        fatal_error("Semantic Error: too many dataframes");
     }
     strncpy(tables[table_count].name, name, sizeof(tables[table_count].name) - 1);
     tables[table_count].name[sizeof(tables[table_count].name) - 1] = '\0';
@@ -138,82 +677,291 @@ static void add_table(const char* name, const char* file)
     table_count++;
 }
 
-static int has_column(DataFrameInfo* t, const char* col)
+static int column_index(DataFrameInfo* t, const char* col)
 {
     int i;
     for (i = 0; i < t->col_count; i++) {
         if (strcmp(t->columns[i], col) == 0) {
-            return 1;
+            return i;
         }
     }
-    return 0;
+    return -1;
 }
 
-static void add_column(DataFrameInfo* t, const char* col)
+static int add_column(DataFrameInfo* t, const char* col)
 {
-    if (has_column(t, col)) return;
+    int idx = column_index(t, col);
+    if (idx >= 0) return idx;
     if (t->col_count >= MAX_COLS) {
-        fprintf(stderr, "Semantic Error: too many columns tracked for '%s'\n", t->name);
-        exit(1);
+        fatal_error("Semantic Error: too many columns tracked for '%s'", t->name);
     }
     strncpy(t->columns[t->col_count], col, sizeof(t->columns[t->col_count]) - 1);
     t->columns[t->col_count][sizeof(t->columns[t->col_count]) - 1] = '\0';
+    t->col_types[t->col_count] = COLTYPE_UNKNOWN;
     t->col_count++;
+    return t->col_count - 1;
 }
 
-static void require_or_learn_column(DataFrameInfo* t, const char* col)
+static int require_or_learn_column(DataFrameInfo* t, const char* col)
 {
-    if (t->col_count > 0 && !has_column(t, col)) {
-        fprintf(stderr, "Semantic Error (line %d): column '%s' not found in dataframe '%s'\n", yylineno, col, t->name);
-        exit(1);
-    }
-    add_column(t, col);
+    return add_column(t, col);
 }
 
 static void remove_column(DataFrameInfo* t, const char* col)
 {
+    int i = column_index(t, col);
+    if (i < 0) {
+        return;
+    }
+    for (; i < t->col_count - 1; i++) {
+        strcpy(t->columns[i], t->columns[i + 1]);
+        t->col_types[i] = t->col_types[i + 1];
+    }
+    t->col_count--;
+}
+
+static void learn_or_validate_column_type(DataFrameInfo* t, int col_idx, ColType ty)
+{
+    ColType current = t->col_types[col_idx];
+    if (current == COLTYPE_UNKNOWN) {
+        t->col_types[col_idx] = ty;
+        return;
+    }
+    if (current != ty) {
+        fatal_error("Type Error: column '%s' in dataframe '%s' used with conflicting types", t->columns[col_idx], t->name);
+    }
+}
+
+static ColType literal_type_from_expr(Expr* e)
+{
+    if (e->kind != EXPR_COMPARE) return COLTYPE_UNKNOWN;
+    return e->as.cmp.is_string ? COLTYPE_STRING : COLTYPE_NUMBER;
+}
+
+static void semantic_check_expr(Expr* e)
+{
+    DataFrameInfo* t;
+    int idx;
+    if (!e) return;
+
+    switch (e->kind) {
+        case EXPR_COMPARE:
+            t = require_table(e->as.cmp.table);
+            idx = require_or_learn_column(t, e->as.cmp.column);
+            learn_or_validate_column_type(t, idx, literal_type_from_expr(e));
+            break;
+        case EXPR_AND:
+        case EXPR_OR:
+            semantic_check_expr(e->as.bin.left);
+            semantic_check_expr(e->as.bin.right);
+            break;
+        case EXPR_NOT:
+            semantic_check_expr(e->as.unary);
+            break;
+        default:
+            break;
+    }
+}
+
+static const char* expr_base_table(Expr* e)
+{
+    const char* left;
+    const char* right;
+    if (!e) return NULL;
+    if (e->kind == EXPR_COMPARE) {
+        return e->as.cmp.table;
+    }
+    if (e->kind == EXPR_NOT) {
+        return expr_base_table(e->as.unary);
+    }
+    left = expr_base_table(e->as.bin.left);
+    right = expr_base_table(e->as.bin.right);
+    if (left && right && strcmp(left, right) != 0) {
+        fatal_error("Semantic Error: WHERE expression mixes multiple dataframes (%s and %s)", left, right);
+    }
+    return left ? left : right;
+}
+
+static void semantic_check_statement(Stmt* s)
+{
     int i;
-    for (i = 0; i < t->col_count; i++) {
-        if (strcmp(t->columns[i], col) == 0) {
-            int j;
-            for (j = i; j < t->col_count - 1; j++) {
-                strcpy(t->columns[j], t->columns[j + 1]);
+    DataFrameInfo* t;
+    int old_idx;
+    int new_idx;
+
+    switch (s->kind) {
+        case STMT_LOAD:
+            add_table(s->as.load.table, s->as.load.file);
+            break;
+        case STMT_SHOW_FILTER:
+            semantic_check_expr(s->as.show_filter.where);
+            (void)require_table(expr_base_table(s->as.show_filter.where));
+            break;
+        case STMT_CHOOSE:
+            t = require_table(s->as.choose.table);
+            for (i = 0; i < s->as.choose.cols->count; i++) {
+                require_or_learn_column(t, s->as.choose.cols->items[i]);
             }
-            t->col_count--;
-            return;
+            break;
+        case STMT_GROUP:
+            t = require_table(s->as.group.table);
+            for (i = 0; i < s->as.group.keys->count; i++) {
+                require_or_learn_column(t, s->as.group.keys->items[i]);
+            }
+            old_idx = require_or_learn_column(t, s->as.group.value_col);
+            if (strcmp(s->as.group.agg, "count") != 0) {
+                learn_or_validate_column_type(t, old_idx, COLTYPE_NUMBER);
+            }
+            break;
+        case STMT_ORDER:
+            t = require_table(s->as.order.table);
+            for (i = 0; i < s->as.order.specs->count; i++) {
+                require_or_learn_column(t, s->as.order.specs->items[i].column);
+            }
+            break;
+        case STMT_SHOW_TABLE:
+            (void)require_table(s->as.show_table.table);
+            break;
+        case STMT_SHOW_FIRST:
+        case STMT_SHOW_LAST:
+            (void)require_table(s->as.show_n.table);
+            if (s->as.show_n.n < 0) {
+                fatal_error("Semantic Error: row count cannot be negative");
+            }
+            break;
+        case STMT_SUMMARIZE:
+            (void)require_table(s->as.summarize.table);
+            break;
+        case STMT_RENAME:
+            t = require_table(s->as.rename.table);
+            old_idx = require_or_learn_column(t, s->as.rename.old_name);
+            new_idx = column_index(t, s->as.rename.new_name);
+            if (new_idx >= 0 && strcmp(s->as.rename.old_name, s->as.rename.new_name) != 0) {
+                fatal_error("Semantic Error: target column '%s' already exists in dataframe '%s'", s->as.rename.new_name, s->as.rename.table);
+            }
+            remove_column(t, s->as.rename.old_name);
+            new_idx = add_column(t, s->as.rename.new_name);
+            t->col_types[new_idx] = t->col_types[old_idx];
+            break;
+        case STMT_REMOVE:
+            t = require_table(s->as.remove.table);
+            require_or_learn_column(t, s->as.remove.column);
+            remove_column(t, s->as.remove.column);
+            break;
+        case STMT_SAVE:
+            (void)require_table(s->as.save.table);
+            break;
+        case STMT_JOIN:
+            (void)require_table(s->as.join.left_table);
+            (void)require_table(s->as.join.right_table);
+            if (strcmp(s->as.join.left_table, s->as.join.left_on_table) != 0) {
+                fatal_error("Semantic Error: JOIN left ON table '%s' does not match left dataframe '%s'", s->as.join.left_on_table, s->as.join.left_table);
+            }
+            if (strcmp(s->as.join.right_table, s->as.join.right_on_table) != 0) {
+                fatal_error("Semantic Error: JOIN right ON table '%s' does not match right dataframe '%s'", s->as.join.right_on_table, s->as.join.right_table);
+            }
+            add_table(s->as.join.out_table, "<join>");
+            break;
+        case STMT_LIMIT:
+        case STMT_OFFSET:
+            (void)require_table(s->as.limit_or_offset.table);
+            if (s->as.limit_or_offset.n < 0) {
+                fatal_error("Semantic Error: LIMIT/OFFSET cannot be negative");
+            }
+            break;
+        case STMT_COMPUTE:
+            t = require_table(s->as.compute.table);
+            if (strcmp(s->as.compute.table, s->as.compute.src_table) != 0) {
+                fatal_error("Semantic Error: COMPUTE source dataframe '%s' must match target dataframe '%s'", s->as.compute.src_table, s->as.compute.table);
+            }
+            old_idx = require_or_learn_column(t, s->as.compute.src_col);
+            learn_or_validate_column_type(t, old_idx, COLTYPE_NUMBER);
+            new_idx = add_column(t, s->as.compute.new_col);
+            learn_or_validate_column_type(t, new_idx, COLTYPE_NUMBER);
+            break;
+        default:
+            break;
+    }
+}
+
+static void semantic_check_program(void)
+{
+    int i;
+    for (i = 0; i < stmt_count; i++) {
+        semantic_check_statement(stmts[i]);
+    }
+}
+
+static char* py_quote(const char* raw)
+{
+    size_t i;
+    size_t extra = 0;
+    char* out;
+    size_t p = 0;
+
+    for (i = 0; raw[i] != '\0'; i++) {
+        if (raw[i] == '\'' || raw[i] == '\\') {
+            extra++;
         }
     }
+
+    out = (char*)malloc(i + extra + 3);
+    if (!out) fatal_error("Out of memory");
+
+    out[p++] = '\'';
+    for (i = 0; raw[i] != '\0'; i++) {
+        if (raw[i] == '\'' || raw[i] == '\\') {
+            out[p++] = '\\';
+        }
+        out[p++] = raw[i];
+    }
+    out[p++] = '\'';
+    out[p] = '\0';
+    return out;
 }
 
-static ColList* make_col_list(const char* first)
+static char* expr_to_python(Expr* e)
 {
-    ColList* list = (ColList*)malloc(sizeof(ColList));
-    if (!list) {
-        fprintf(stderr, "Out of memory\n");
-        exit(1);
-    }
-    list->count = 0;
-    list->items[list->count++] = strdup(first);
-    return list;
-}
+    char* left;
+    char* right;
+    char* out;
+    char* lit;
 
-static ColList* append_col(ColList* list, const char* col)
-{
-    if (list->count >= MAX_COLS) {
-        fprintf(stderr, "Too many columns in list\n");
-        exit(1);
+    if (!e) {
+        return xstrdup("True");
     }
-    list->items[list->count++] = strdup(col);
-    return list;
-}
 
-static void free_col_list(ColList* list)
-{
-    int i;
-    for (i = 0; i < list->count; i++) {
-        free(list->items[i]);
+    switch (e->kind) {
+        case EXPR_COMPARE:
+            if (e->as.cmp.is_string) {
+                lit = py_quote(e->as.cmp.value);
+                out = xasprintf("%s['%s'] %s %s", e->as.cmp.table, e->as.cmp.column, e->as.cmp.op, lit);
+                free(lit);
+                return out;
+            }
+            return xasprintf("%s['%s'] %s %s", e->as.cmp.table, e->as.cmp.column, e->as.cmp.op, e->as.cmp.value);
+        case EXPR_AND:
+            left = expr_to_python(e->as.bin.left);
+            right = expr_to_python(e->as.bin.right);
+            out = xasprintf("(%s) & (%s)", left, right);
+            free(left);
+            free(right);
+            return out;
+        case EXPR_OR:
+            left = expr_to_python(e->as.bin.left);
+            right = expr_to_python(e->as.bin.right);
+            out = xasprintf("(%s) | (%s)", left, right);
+            free(left);
+            free(right);
+            return out;
+        case EXPR_NOT:
+            left = expr_to_python(e->as.unary);
+            out = xasprintf("~(%s)", left);
+            free(left);
+            return out;
+        default:
+            return xstrdup("True");
     }
-    free(list);
 }
 
 static void emit_header(void)
@@ -222,14 +970,319 @@ static void emit_header(void)
     fprintf(pyout, "import matplotlib.pyplot as plt\n\n");
 }
 
-static const char* py_op(const char* op)
+static void emit_ast_expr(FILE* out, Expr* e)
 {
-    return op;
+    if (!e) {
+        fprintf(out, "<empty>");
+        return;
+    }
+    switch (e->kind) {
+        case EXPR_COMPARE:
+            fprintf(out, "%s.%s %s %s", e->as.cmp.table, e->as.cmp.column, e->as.cmp.op, e->as.cmp.value);
+            break;
+        case EXPR_AND:
+            fprintf(out, "(");
+            emit_ast_expr(out, e->as.bin.left);
+            fprintf(out, " AND ");
+            emit_ast_expr(out, e->as.bin.right);
+            fprintf(out, ")");
+            break;
+        case EXPR_OR:
+            fprintf(out, "(");
+            emit_ast_expr(out, e->as.bin.left);
+            fprintf(out, " OR ");
+            emit_ast_expr(out, e->as.bin.right);
+            fprintf(out, ")");
+            break;
+        case EXPR_NOT:
+            fprintf(out, "NOT(");
+            emit_ast_expr(out, e->as.unary);
+            fprintf(out, ")");
+            break;
+        default:
+            fprintf(out, "<expr?>");
+            break;
+    }
+}
+
+static void emit_ast(void)
+{
+    int i;
+    int j;
+    fprintf(stdout, "AST:\n");
+    for (i = 0; i < stmt_count; i++) {
+        Stmt* s = stmts[i];
+        fprintf(stdout, "  [%d] ", i + 1);
+        switch (s->kind) {
+            case STMT_LOAD:
+                fprintf(stdout, "LOAD file='%s' AS %s\n", s->as.load.file, s->as.load.table);
+                break;
+            case STMT_SHOW_FILTER:
+                fprintf(stdout, "SHOW ROWS WHERE ");
+                emit_ast_expr(stdout, s->as.show_filter.where);
+                fprintf(stdout, "\n");
+                break;
+            case STMT_CHOOSE:
+                fprintf(stdout, "CHOOSE COLUMNS %s ", s->as.choose.table);
+                for (j = 0; j < s->as.choose.cols->count; j++) {
+                    fprintf(stdout, "%s%s", s->as.choose.cols->items[j], (j + 1 == s->as.choose.cols->count) ? "" : ",");
+                }
+                fprintf(stdout, "\n");
+                break;
+            case STMT_GROUP:
+                fprintf(stdout, "GROUP BY %s KEYS=", s->as.group.table);
+                for (j = 0; j < s->as.group.keys->count; j++) {
+                    fprintf(stdout, "%s%s", s->as.group.keys->items[j], (j + 1 == s->as.group.keys->count) ? "" : ",");
+                }
+                fprintf(stdout, " AGG=%s(%s)\n", s->as.group.agg, s->as.group.value_col);
+                break;
+            case STMT_ORDER:
+                fprintf(stdout, "ORDER BY %s KEYS=", s->as.order.table);
+                for (j = 0; j < s->as.order.specs->count; j++) {
+                    fprintf(stdout, "%s %s%s",
+                        s->as.order.specs->items[j].column,
+                        s->as.order.specs->items[j].descending ? "DESC" : "ASC",
+                        (j + 1 == s->as.order.specs->count) ? "" : ",");
+                }
+                fprintf(stdout, "\n");
+                break;
+            case STMT_SHOW_TABLE:
+                fprintf(stdout, "SHOW TABLE %s\n", s->as.show_table.table);
+                break;
+            case STMT_SHOW_FIRST:
+                fprintf(stdout, "SHOW FIRST %s %d\n", s->as.show_n.table, s->as.show_n.n);
+                break;
+            case STMT_SHOW_LAST:
+                fprintf(stdout, "SHOW LAST %s %d\n", s->as.show_n.table, s->as.show_n.n);
+                break;
+            case STMT_SUMMARIZE:
+                fprintf(stdout, "SUMMARIZE %s\n", s->as.summarize.table);
+                break;
+            case STMT_RENAME:
+                fprintf(stdout, "RENAME COLUMN %s %s=%s\n", s->as.rename.table, s->as.rename.old_name, s->as.rename.new_name);
+                break;
+            case STMT_REMOVE:
+                fprintf(stdout, "REMOVE COLUMN %s %s\n", s->as.remove.table, s->as.remove.column);
+                break;
+            case STMT_SAVE:
+                fprintf(stdout, "SAVE TO FILE %s '%s'\n", s->as.save.table, s->as.save.file);
+                break;
+            case STMT_JOIN:
+                fprintf(stdout, "JOIN %s WITH %s ON %s.%s=%s.%s AS %s\n",
+                    s->as.join.left_table,
+                    s->as.join.right_table,
+                    s->as.join.left_on_table,
+                    s->as.join.left_on_col,
+                    s->as.join.right_on_table,
+                    s->as.join.right_on_col,
+                    s->as.join.out_table);
+                break;
+            case STMT_LIMIT:
+                fprintf(stdout, "LIMIT %s %d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                break;
+            case STMT_OFFSET:
+                fprintf(stdout, "OFFSET %s %d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                break;
+            case STMT_COMPUTE:
+                fprintf(stdout, "COMPUTE %s %s=%s.%s%s%s\n",
+                    s->as.compute.table,
+                    s->as.compute.new_col,
+                    s->as.compute.src_table,
+                    s->as.compute.src_col,
+                    s->as.compute.op,
+                    s->as.compute.number);
+                break;
+            default:
+                fprintf(stdout, "<unknown statement>\n");
+                break;
+        }
+    }
+}
+
+static void emit_ir(void)
+{
+    int i;
+    fprintf(stdout, "IR:\n");
+    for (i = 0; i < stmt_count; i++) {
+        Stmt* s = stmts[i];
+        switch (s->kind) {
+            case STMT_LOAD:
+                fprintf(stdout, "  SCAN table=%s source=%s\n", s->as.load.table, s->as.load.file);
+                break;
+            case STMT_SHOW_FILTER:
+                fprintf(stdout, "  FILTER table=%s\n", expr_base_table(s->as.show_filter.where));
+                break;
+            case STMT_CHOOSE:
+                fprintf(stdout, "  PROJECT table=%s cols=%d\n", s->as.choose.table, s->as.choose.cols->count);
+                break;
+            case STMT_GROUP:
+                fprintf(stdout, "  GROUP_AGG table=%s keys=%d agg=%s col=%s\n", s->as.group.table, s->as.group.keys->count, s->as.group.agg, s->as.group.value_col);
+                break;
+            case STMT_ORDER:
+                fprintf(stdout, "  SORT table=%s keys=%d\n", s->as.order.table, s->as.order.specs->count);
+                break;
+            case STMT_SHOW_TABLE:
+            case STMT_SHOW_FIRST:
+            case STMT_SHOW_LAST:
+                fprintf(stdout, "  PRINT table=%s\n", s->kind == STMT_SHOW_TABLE ? s->as.show_table.table : s->as.show_n.table);
+                break;
+            case STMT_SUMMARIZE:
+                fprintf(stdout, "  DESCRIBE table=%s\n", s->as.summarize.table);
+                break;
+            case STMT_RENAME:
+                fprintf(stdout, "  RENAME table=%s old=%s new=%s\n", s->as.rename.table, s->as.rename.old_name, s->as.rename.new_name);
+                break;
+            case STMT_REMOVE:
+                fprintf(stdout, "  DROP_COLUMN table=%s col=%s\n", s->as.remove.table, s->as.remove.column);
+                break;
+            case STMT_SAVE:
+                fprintf(stdout, "  WRITE_CSV table=%s file=%s\n", s->as.save.table, s->as.save.file);
+                break;
+            case STMT_JOIN:
+                fprintf(stdout, "  JOIN out=%s left=%s right=%s\n", s->as.join.out_table, s->as.join.left_table, s->as.join.right_table);
+                break;
+            case STMT_LIMIT:
+                fprintf(stdout, "  LIMIT table=%s n=%d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                break;
+            case STMT_OFFSET:
+                fprintf(stdout, "  OFFSET table=%s n=%d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                break;
+            case STMT_COMPUTE:
+                fprintf(stdout, "  COMPUTE table=%s new_col=%s\n", s->as.compute.table, s->as.compute.new_col);
+                break;
+            default:
+                fprintf(stdout, "  <unknown IR>\n");
+                break;
+        }
+    }
+}
+
+static void optimize_program(void)
+{
+    if (opt_level <= 0) {
+        return;
+    }
+    /* Placeholder for future optimizations: predicate pushdown/projection pruning. */
+}
+
+static const char* agg_to_pandas(const char* agg)
+{
+    if (strcmp(agg, "sum") == 0) return "sum";
+    if (strcmp(agg, "count") == 0) return "count";
+    if (strcmp(agg, "avg") == 0) return "mean";
+    if (strcmp(agg, "min") == 0) return "min";
+    if (strcmp(agg, "max") == 0) return "max";
+    return agg;
+}
+
+static void emit_python_program(void)
+{
+    int i;
+    int j;
+    char* expr_py;
+
+    emit_header();
+
+    for (i = 0; i < stmt_count; i++) {
+        Stmt* s = stmts[i];
+        switch (s->kind) {
+            case STMT_LOAD:
+                fprintf(pyout, "%s = pd.read_csv('%s')\n", s->as.load.table, s->as.load.file);
+                break;
+            case STMT_SHOW_FILTER:
+                expr_py = expr_to_python(s->as.show_filter.where);
+                fprintf(pyout, "print(%s[%s])\n", expr_base_table(s->as.show_filter.where), expr_py);
+                free(expr_py);
+                break;
+            case STMT_CHOOSE:
+                fprintf(pyout, "print(%s[[", s->as.choose.table);
+                for (j = 0; j < s->as.choose.cols->count; j++) {
+                    fprintf(pyout, "'%s'%s", s->as.choose.cols->items[j], (j + 1 == s->as.choose.cols->count) ? "" : ", ");
+                }
+                fprintf(pyout, "]])\n");
+                break;
+            case STMT_GROUP:
+                fprintf(pyout, "print(%s.groupby([", s->as.group.table);
+                for (j = 0; j < s->as.group.keys->count; j++) {
+                    fprintf(pyout, "'%s'%s", s->as.group.keys->items[j], (j + 1 == s->as.group.keys->count) ? "" : ", ");
+                }
+                fprintf(pyout, "], as_index=False)['%s'].%s())\n", s->as.group.value_col, agg_to_pandas(s->as.group.agg));
+                break;
+            case STMT_ORDER:
+                fprintf(pyout, "%s = %s.sort_values(by=[", s->as.order.table, s->as.order.table);
+                for (j = 0; j < s->as.order.specs->count; j++) {
+                    fprintf(pyout, "'%s'%s", s->as.order.specs->items[j].column, (j + 1 == s->as.order.specs->count) ? "" : ", ");
+                }
+                fprintf(pyout, "], ascending=[");
+                for (j = 0; j < s->as.order.specs->count; j++) {
+                    fprintf(pyout, "%s%s", s->as.order.specs->items[j].descending ? "False" : "True", (j + 1 == s->as.order.specs->count) ? "" : ", ");
+                }
+                fprintf(pyout, "])\n");
+                break;
+            case STMT_SHOW_TABLE:
+                fprintf(pyout, "print(%s)\n", s->as.show_table.table);
+                break;
+            case STMT_SHOW_FIRST:
+                fprintf(pyout, "print(%s.head(%d))\n", s->as.show_n.table, s->as.show_n.n);
+                break;
+            case STMT_SHOW_LAST:
+                fprintf(pyout, "print(%s.tail(%d))\n", s->as.show_n.table, s->as.show_n.n);
+                break;
+            case STMT_SUMMARIZE:
+                fprintf(pyout, "print(%s.describe(include='all'))\n", s->as.summarize.table);
+                break;
+            case STMT_RENAME:
+                fprintf(pyout, "%s = %s.rename(columns={'%s': '%s'})\n", s->as.rename.table, s->as.rename.table, s->as.rename.old_name, s->as.rename.new_name);
+                break;
+            case STMT_REMOVE:
+                fprintf(pyout, "%s = %s.drop(columns=['%s'])\n", s->as.remove.table, s->as.remove.table, s->as.remove.column);
+                break;
+            case STMT_SAVE:
+                fprintf(pyout, "%s.to_csv('%s', index=False)\n", s->as.save.table, s->as.save.file);
+                break;
+            case STMT_JOIN:
+                fprintf(pyout,
+                    "%s = %s.merge(%s, left_on='%s', right_on='%s', how='inner')\n",
+                    s->as.join.out_table,
+                    s->as.join.left_table,
+                    s->as.join.right_table,
+                    s->as.join.left_on_col,
+                    s->as.join.right_on_col);
+                break;
+            case STMT_LIMIT:
+                fprintf(pyout, "print(%s.head(%d))\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                break;
+            case STMT_OFFSET:
+                fprintf(pyout, "print(%s.iloc[%d:])\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                break;
+            case STMT_COMPUTE:
+                fprintf(pyout,
+                    "%s['%s'] = %s['%s'] %s %s\n",
+                    s->as.compute.table,
+                    s->as.compute.new_col,
+                    s->as.compute.src_table,
+                    s->as.compute.src_col,
+                    s->as.compute.op,
+                    s->as.compute.number);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+static void cleanup_program(void)
+{
+    int i;
+    for (i = 0; i < stmt_count; i++) {
+        free_stmt(stmts[i]);
+    }
+    stmt_count = 0;
 }
 
 
 /* Line 189 of yacc.c  */
-#line 233 "datascript.tab.c"
+#line 1286 "datascript.tab.c"
 
 /* Enabling traces.  */
 #ifndef YYDEBUG
@@ -241,7 +1294,7 @@ static const char* py_op(const char* op)
 # undef YYERROR_VERBOSE
 # define YYERROR_VERBOSE 1
 #else
-# define YYERROR_VERBOSE 0
+# define YYERROR_VERBOSE 1
 #endif
 
 /* Enabling the token table.  */
@@ -249,17 +1302,6 @@ static const char* py_op(const char* op)
 # define YYTOKEN_TABLE 0
 #endif
 
-/* "%code requires" blocks.  */
-
-/* Line 209 of yacc.c  */
-#line 160 "datascript.y"
-
-typedef struct ColList ColList;
-
-
-
-/* Line 209 of yacc.c  */
-#line 263 "datascript.tab.c"
 
 /* Tokens.  */
 #ifndef YYTOKENTYPE
@@ -279,30 +1321,49 @@ typedef struct ColList ColList;
      GROUP = 267,
      BY = 268,
      SUM = 269,
-     ORDER = 270,
-     DESC = 271,
-     FIRST = 272,
-     LAST = 273,
-     SUMMARIZE = 274,
-     RENAME = 275,
-     COLUMN = 276,
-     REMOVE = 277,
-     SAVE = 278,
-     TO = 279,
-     GE = 280,
-     LE = 281,
-     NE = 282,
-     EQEQ = 283,
-     GT = 284,
-     LT = 285,
-     ASSIGN = 286,
-     COMMA = 287,
-     DOT = 288,
-     NEWLINE = 289,
-     INVALID = 290,
-     IDENTIFIER = 291,
-     STRING = 292,
-     NUMBER = 293
+     COUNT = 270,
+     AVG = 271,
+     MIN_KW = 272,
+     MAX_KW = 273,
+     ORDER = 274,
+     DESC = 275,
+     FIRST = 276,
+     LAST = 277,
+     SUMMARIZE = 278,
+     RENAME = 279,
+     COLUMN = 280,
+     REMOVE = 281,
+     SAVE = 282,
+     TO = 283,
+     JOIN = 284,
+     WITH = 285,
+     ON = 286,
+     LIMIT = 287,
+     OFFSET = 288,
+     COMPUTE = 289,
+     AND = 290,
+     OR = 291,
+     NOT = 292,
+     GE = 293,
+     LE = 294,
+     NE = 295,
+     EQEQ = 296,
+     GT = 297,
+     LT = 298,
+     ASSIGN = 299,
+     COMMA = 300,
+     DOT = 301,
+     LPAREN = 302,
+     RPAREN = 303,
+     PLUS = 304,
+     MINUS = 305,
+     STAR = 306,
+     SLASH = 307,
+     NEWLINE = 308,
+     INVALID = 309,
+     IDENTIFIER = 310,
+     STRING = 311,
+     NUMBER = 312
    };
 #endif
 
@@ -313,15 +1374,18 @@ typedef union YYSTYPE
 {
 
 /* Line 214 of yacc.c  */
-#line 164 "datascript.y"
+#line 1215 "datascript.y"
 
     char* str;
-    ColList* cols;
+    StrList* slist;
+    OrderSpecList* olist;
+    Expr* expr;
+    Stmt* stmt;
 
 
 
 /* Line 214 of yacc.c  */
-#line 325 "datascript.tab.c"
+#line 1389 "datascript.tab.c"
 } YYSTYPE;
 # define YYSTYPE_IS_TRIVIAL 1
 # define yystype YYSTYPE /* obsolescent; will be withdrawn */
@@ -333,7 +1397,7 @@ typedef union YYSTYPE
 
 
 /* Line 264 of yacc.c  */
-#line 337 "datascript.tab.c"
+#line 1401 "datascript.tab.c"
 
 #ifdef short
 # undef short
@@ -546,22 +1610,22 @@ union yyalloc
 #endif
 
 /* YYFINAL -- State number of the termination state.  */
-#define YYFINAL  26
+#define YYFINAL  2
 /* YYLAST -- Last index in YYTABLE.  */
-#define YYLAST   76
+#define YYLAST   125
 
 /* YYNTOKENS -- Number of terminals.  */
-#define YYNTOKENS  39
+#define YYNTOKENS  58
 /* YYNNTS -- Number of nonterminals.  */
-#define YYNNTS  6
+#define YYNNTS  11
 /* YYNRULES -- Number of rules.  */
-#define YYNRULES  27
+#define YYNRULES  49
 /* YYNRULES -- Number of states.  */
-#define YYNSTATES  73
+#define YYNSTATES  125
 
 /* YYTRANSLATE(YYLEX) -- Bison symbol number corresponding to YYLEX.  */
 #define YYUNDEFTOK  2
-#define YYMAXUTOK   293
+#define YYMAXUTOK   312
 
 #define YYTRANSLATE(YYX)						\
   ((unsigned int) (YYX) <= YYMAXUTOK ? yytranslate[YYX] : YYUNDEFTOK)
@@ -598,7 +1662,9 @@ static const yytype_uint8 yytranslate[] =
        5,     6,     7,     8,     9,    10,    11,    12,    13,    14,
       15,    16,    17,    18,    19,    20,    21,    22,    23,    24,
       25,    26,    27,    28,    29,    30,    31,    32,    33,    34,
-      35,    36,    37,    38
+      35,    36,    37,    38,    39,    40,    41,    42,    43,    44,
+      45,    46,    47,    48,    49,    50,    51,    52,    53,    54,
+      55,    56,    57
 };
 
 #if YYDEBUG
@@ -606,34 +1672,45 @@ static const yytype_uint8 yytranslate[] =
    YYRHS.  */
 static const yytype_uint8 yyprhs[] =
 {
-       0,     0,     3,     6,     8,    10,    13,    19,    28,    37,
-      42,    50,    56,    63,    67,    72,    77,    80,    87,    92,
-      98,   100,   104,   106,   108,   110,   112,   114
+       0,     0,     3,     4,     7,     9,    12,    18,    23,    28,
+      36,    42,    46,    51,    56,    59,    66,    71,    77,    92,
+      96,   100,   110,   112,   116,   118,   121,   125,   130,   132,
+     136,   140,   144,   147,   153,   159,   161,   163,   165,   167,
+     169,   171,   173,   175,   177,   179,   181,   183,   185,   187
 };
 
 /* YYRHS -- A `-1'-separated list of the rules' RHS.  */
 static const yytype_int8 yyrhs[] =
 {
-      40,     0,    -1,    40,    41,    -1,    41,    -1,    34,    -1,
-      42,    34,    -1,     3,     4,    37,     5,    36,    -1,     6,
-       7,     8,    36,    33,    36,    44,    38,    -1,     6,     7,
-       8,    36,    33,    36,    44,    37,    -1,    10,    11,    36,
-      43,    -1,    12,    13,    36,    13,    36,    14,    36,    -1,
-      15,    13,    36,    13,    36,    -1,    15,    13,    36,    13,
-      36,    16,    -1,     6,     9,    36,    -1,     6,    17,    36,
-      38,    -1,     6,    18,    36,    38,    -1,    19,    36,    -1,
-      20,    21,    36,    36,    31,    36,    -1,    22,    21,    36,
-      36,    -1,    23,    24,     4,    36,    37,    -1,    36,    -1,
-      43,    32,    36,    -1,    29,    -1,    30,    -1,    25,    -1,
-      26,    -1,    27,    -1,    28,    -1
+      59,     0,    -1,    -1,    59,    60,    -1,    53,    -1,    61,
+      53,    -1,     3,     4,    56,     5,    55,    -1,     6,     7,
+       8,    64,    -1,    10,    11,    55,    62,    -1,    12,    13,
+      55,    13,    62,    67,    55,    -1,    19,    13,    55,    13,
+      63,    -1,     6,     9,    55,    -1,     6,    21,    55,    57,
+      -1,     6,    22,    55,    57,    -1,    23,    55,    -1,    24,
+      25,    55,    55,    44,    55,    -1,    26,    25,    55,    55,
+      -1,    27,    28,     4,    55,    56,    -1,    29,    55,    30,
+      55,    31,    55,    46,    55,    44,    55,    46,    55,     5,
+      55,    -1,    32,    55,    57,    -1,    33,    55,    57,    -1,
+      34,    55,    55,    44,    55,    46,    55,    68,    57,    -1,
+      55,    -1,    62,    45,    55,    -1,    55,    -1,    55,    20,
+      -1,    63,    45,    55,    -1,    63,    45,    55,    20,    -1,
+      65,    -1,    47,    64,    48,    -1,    64,    35,    64,    -1,
+      64,    36,    64,    -1,    37,    64,    -1,    55,    46,    55,
+      66,    57,    -1,    55,    46,    55,    66,    56,    -1,    42,
+      -1,    43,    -1,    38,    -1,    39,    -1,    40,    -1,    41,
+      -1,    14,    -1,    15,    -1,    16,    -1,    17,    -1,    18,
+      -1,    49,    -1,    50,    -1,    51,    -1,    52,    -1
 };
 
 /* YYRLINE[YYN] -- source line where rule number YYN was defined.  */
 static const yytype_uint16 yyrline[] =
 {
-       0,   188,   188,   189,   193,   194,   198,   204,   211,   218,
-     231,   239,   246,   253,   259,   265,   271,   277,   290,   298,
-     307,   312,   320,   321,   322,   323,   324,   325
+       0,  1251,  1251,  1253,  1257,  1258,  1262,  1267,  1271,  1276,
+    1281,  1286,  1291,  1296,  1301,  1306,  1311,  1316,  1321,  1326,
+    1331,  1336,  1344,  1349,  1357,  1362,  1367,  1372,  1380,  1384,
+    1388,  1392,  1396,  1403,  1408,  1416,  1417,  1418,  1419,  1420,
+    1421,  1425,  1426,  1427,  1428,  1429,  1433,  1434,  1435,  1436
 };
 #endif
 
@@ -643,11 +1720,15 @@ static const yytype_uint16 yyrline[] =
 static const char *const yytname[] =
 {
   "$end", "error", "$undefined", "LOAD", "FILE_KW", "AS", "SHOW", "ROWS",
-  "WHERE", "TABLE_KW", "CHOOSE", "COLUMNS", "GROUP", "BY", "SUM", "ORDER",
-  "DESC", "FIRST", "LAST", "SUMMARIZE", "RENAME", "COLUMN", "REMOVE",
-  "SAVE", "TO", "GE", "LE", "NE", "EQEQ", "GT", "LT", "ASSIGN", "COMMA",
-  "DOT", "NEWLINE", "INVALID", "IDENTIFIER", "STRING", "NUMBER", "$accept",
-  "program", "line", "statement", "column_list", "relop", 0
+  "WHERE", "TABLE_KW", "CHOOSE", "COLUMNS", "GROUP", "BY", "SUM", "COUNT",
+  "AVG", "MIN_KW", "MAX_KW", "ORDER", "DESC", "FIRST", "LAST", "SUMMARIZE",
+  "RENAME", "COLUMN", "REMOVE", "SAVE", "TO", "JOIN", "WITH", "ON",
+  "LIMIT", "OFFSET", "COMPUTE", "AND", "OR", "NOT", "GE", "LE", "NE",
+  "EQEQ", "GT", "LT", "ASSIGN", "COMMA", "DOT", "LPAREN", "RPAREN", "PLUS",
+  "MINUS", "STAR", "SLASH", "NEWLINE", "INVALID", "IDENTIFIER", "STRING",
+  "NUMBER", "$accept", "program", "line", "statement", "column_list",
+  "order_spec_list", "where_expr", "predicate", "relop", "agg_func",
+  "arithop", 0
 };
 #endif
 
@@ -659,24 +1740,30 @@ static const yytype_uint16 yytoknum[] =
        0,   256,   257,   258,   259,   260,   261,   262,   263,   264,
      265,   266,   267,   268,   269,   270,   271,   272,   273,   274,
      275,   276,   277,   278,   279,   280,   281,   282,   283,   284,
-     285,   286,   287,   288,   289,   290,   291,   292,   293
+     285,   286,   287,   288,   289,   290,   291,   292,   293,   294,
+     295,   296,   297,   298,   299,   300,   301,   302,   303,   304,
+     305,   306,   307,   308,   309,   310,   311,   312
 };
 # endif
 
 /* YYR1[YYN] -- Symbol number of symbol that rule YYN derives.  */
 static const yytype_uint8 yyr1[] =
 {
-       0,    39,    40,    40,    41,    41,    42,    42,    42,    42,
-      42,    42,    42,    42,    42,    42,    42,    42,    42,    42,
-      43,    43,    44,    44,    44,    44,    44,    44
+       0,    58,    59,    59,    60,    60,    61,    61,    61,    61,
+      61,    61,    61,    61,    61,    61,    61,    61,    61,    61,
+      61,    61,    62,    62,    63,    63,    63,    63,    64,    64,
+      64,    64,    64,    65,    65,    66,    66,    66,    66,    66,
+      66,    67,    67,    67,    67,    67,    68,    68,    68,    68
 };
 
 /* YYR2[YYN] -- Number of symbols composing right hand side of rule YYN.  */
 static const yytype_uint8 yyr2[] =
 {
-       0,     2,     2,     1,     1,     2,     5,     8,     8,     4,
-       7,     5,     6,     3,     4,     4,     2,     6,     4,     5,
-       1,     3,     1,     1,     1,     1,     1,     1
+       0,     2,     0,     2,     1,     2,     5,     4,     4,     7,
+       5,     3,     4,     4,     2,     6,     4,     5,    14,     3,
+       3,     9,     1,     3,     1,     2,     3,     4,     1,     3,
+       3,     3,     2,     5,     5,     1,     1,     1,     1,     1,
+       1,     1,     1,     1,     1,     1,     1,     1,     1,     1
 };
 
 /* YYDEFACT[STATE-NAME] -- Default rule to reduce with in state
@@ -684,41 +1771,53 @@ static const yytype_uint8 yyr2[] =
    means the default is an error.  */
 static const yytype_uint8 yydefact[] =
 {
-       0,     0,     0,     0,     0,     0,     0,     0,     0,     0,
-       4,     0,     3,     0,     0,     0,     0,     0,     0,     0,
-       0,     0,    16,     0,     0,     0,     1,     2,     5,     0,
-       0,    13,     0,     0,     0,     0,     0,     0,     0,     0,
-       0,     0,    14,    15,    20,     9,     0,     0,     0,    18,
-       0,     6,     0,     0,     0,    11,     0,    19,     0,    21,
-       0,    12,    17,    24,    25,    26,    27,    22,    23,     0,
-      10,     8,     7
+       2,     0,     1,     0,     0,     0,     0,     0,     0,     0,
+       0,     0,     0,     0,     0,     0,     4,     3,     0,     0,
+       0,     0,     0,     0,     0,     0,     0,    14,     0,     0,
+       0,     0,     0,     0,     0,     5,     0,     0,    11,     0,
+       0,     0,     0,     0,     0,     0,     0,     0,    19,    20,
+       0,     0,     0,     0,     0,     7,    28,    12,    13,    22,
+       8,     0,     0,     0,    16,     0,     0,     0,     6,    32,
+       0,     0,     0,     0,     0,     0,    24,    10,     0,    17,
+       0,     0,    29,     0,    30,    31,    23,    41,    42,    43,
+      44,    45,     0,    25,     0,    15,     0,     0,    37,    38,
+      39,    40,    35,    36,     0,     9,    26,     0,     0,    34,
+      33,    27,     0,    46,    47,    48,    49,     0,     0,    21,
+       0,     0,     0,     0,    18
 };
 
 /* YYDEFGOTO[NTERM-NUM].  */
 static const yytype_int8 yydefgoto[] =
 {
-      -1,    11,    12,    13,    45,    69
+      -1,     1,    17,    18,    60,    77,    55,    56,   104,    92,
+     117
 };
 
 /* YYPACT[STATE-NUM] -- Index in YYTABLE of the portion describing
    STATE-NUM.  */
-#define YYPACT_NINF -37
+#define YYPACT_NINF -52
 static const yytype_int8 yypact[] =
 {
-      18,     1,     9,    -7,    -6,    -5,   -27,   -10,    -8,     5,
-     -37,     0,   -37,   -20,   -12,    23,   -19,    -4,    -1,     3,
-      12,    13,   -37,    14,    15,    32,   -37,   -37,   -37,    48,
-      19,   -37,    16,    20,    21,    43,    46,    24,    25,    26,
-      27,    31,   -37,   -37,   -37,    33,    30,    34,    36,   -37,
-      35,   -37,    37,    38,    54,    53,    39,   -37,    17,   -37,
-      40,   -37,   -37,   -37,   -37,   -37,   -37,   -37,   -37,   -36,
-     -37,   -37,   -37
+     -52,     0,   -52,     5,    28,    14,    -2,    29,   -12,    20,
+      21,    19,    -7,    -4,    -3,     6,   -52,   -52,     7,     8,
+      54,    10,    11,    12,    13,    15,    17,   -52,    18,    22,
+      59,    39,    23,    24,    27,   -52,    66,   -19,   -52,    26,
+      30,    31,    61,    62,    33,    34,    35,    36,   -52,   -52,
+      32,    37,   -19,   -19,    38,   -31,   -52,   -52,   -52,   -52,
+      40,    31,    41,    49,   -52,    42,    47,    44,   -52,   -52,
+     -28,    45,   -19,   -19,    46,    -1,    74,    50,    48,   -52,
+      51,    56,   -52,    16,   -52,    69,   -52,   -52,   -52,   -52,
+     -52,   -52,    52,   -52,    53,   -52,    63,    55,   -52,   -52,
+     -52,   -52,   -52,   -52,   -26,   -52,    77,    57,   -11,   -52,
+     -52,   -52,    67,   -52,   -52,   -52,   -52,    58,    64,   -52,
+      68,    65,   100,    70,   -52
 };
 
 /* YYPGOTO[NTERM-NUM].  */
 static const yytype_int8 yypgoto[] =
 {
-     -37,   -37,    60,   -37,   -37,   -37
+     -52,   -52,   -52,   -52,    60,   -52,   -51,   -52,   -52,   -52,
+     -52
 };
 
 /* YYTABLE[YYPACT[STATE-NUM]].  What to do in state STATE-NUM.  If
@@ -728,40 +1827,55 @@ static const yytype_int8 yypgoto[] =
 #define YYTABLE_NINF -1
 static const yytype_uint8 yytable[] =
 {
-      26,    71,    72,     1,    19,    14,     2,    20,    21,    22,
-       3,    23,     4,    24,    28,     5,    15,    31,    16,     6,
-       7,     1,     8,     9,     2,    29,    17,    18,     3,    25,
-       4,    30,    32,     5,    10,    33,    39,     6,     7,    34,
-       8,     9,    63,    64,    65,    66,    67,    68,    35,    36,
-      37,    38,    10,    40,    42,    41,    46,    44,    43,    47,
-      48,    49,    50,    51,    52,    53,    54,    56,    60,    61,
-      55,    27,    57,    58,    59,    62,    70
+       2,    69,    70,     3,    72,    73,     4,    72,    73,    19,
+       5,    25,     6,    87,    88,    89,    90,    91,    52,     7,
+      82,    84,    85,     8,     9,    24,    10,    11,    53,    12,
+     109,   110,    13,    14,    15,    20,    54,    21,   113,   114,
+     115,   116,    26,    27,    74,    28,    29,    30,    31,    22,
+      23,    32,    33,    16,    98,    99,   100,   101,   102,   103,
+      35,    34,    37,    46,    36,    38,    39,    40,    41,    47,
+      42,    51,    43,    44,    61,    62,    67,    45,    80,     0,
+      48,    49,    50,    57,    71,    74,    59,    58,    63,    64,
+      65,    66,    68,    78,    93,    94,    76,   111,    79,    81,
+      83,    86,    97,    95,    72,   123,    96,   105,   106,   107,
+     108,   118,   112,     0,   121,   119,     0,     0,     0,   120,
+     122,    75,     0,     0,     0,   124
 };
 
-static const yytype_uint8 yycheck[] =
+static const yytype_int8 yycheck[] =
 {
-       0,    37,    38,     3,    11,     4,     6,    13,    13,    36,
-      10,    21,    12,    21,    34,    15,     7,    36,     9,    19,
-      20,     3,    22,    23,     6,    37,    17,    18,    10,    24,
-      12,     8,    36,    15,    34,    36,     4,    19,    20,    36,
-      22,    23,    25,    26,    27,    28,    29,    30,    36,    36,
-      36,    36,    34,     5,    38,    36,    13,    36,    38,    13,
-      36,    36,    36,    36,    33,    32,    36,    31,    14,    16,
-      36,    11,    37,    36,    36,    36,    36
+       0,    52,    53,     3,    35,    36,     6,    35,    36,     4,
+      10,    13,    12,    14,    15,    16,    17,    18,    37,    19,
+      48,    72,    73,    23,    24,    11,    26,    27,    47,    29,
+      56,    57,    32,    33,    34,     7,    55,     9,    49,    50,
+      51,    52,    13,    55,    45,    25,    25,    28,    55,    21,
+      22,    55,    55,    53,    38,    39,    40,    41,    42,    43,
+      53,    55,     8,     4,    56,    55,    55,    55,    55,    30,
+      55,     5,    55,    55,    13,    13,    44,    55,    31,    -1,
+      57,    57,    55,    57,    46,    45,    55,    57,    55,    55,
+      55,    55,    55,    44,    20,    45,    55,    20,    56,    55,
+      55,    55,    46,    55,    35,     5,    55,    55,    55,    46,
+      55,    44,    55,    -1,    46,    57,    -1,    -1,    -1,    55,
+      55,    61,    -1,    -1,    -1,    55
 };
 
 /* YYSTOS[STATE-NUM] -- The (internal number of the) accessing
    symbol of state STATE-NUM.  */
 static const yytype_uint8 yystos[] =
 {
-       0,     3,     6,    10,    12,    15,    19,    20,    22,    23,
-      34,    40,    41,    42,     4,     7,     9,    17,    18,    11,
-      13,    13,    36,    21,    21,    24,     0,    41,    34,    37,
-       8,    36,    36,    36,    36,    36,    36,    36,    36,     4,
-       5,    36,    38,    38,    36,    43,    13,    13,    36,    36,
-      36,    36,    33,    32,    36,    36,    31,    37,    36,    36,
-      14,    16,    36,    25,    26,    27,    28,    29,    30,    44,
-      36,    37,    38
+       0,    59,     0,     3,     6,    10,    12,    19,    23,    24,
+      26,    27,    29,    32,    33,    34,    53,    60,    61,     4,
+       7,     9,    21,    22,    11,    13,    13,    55,    25,    25,
+      28,    55,    55,    55,    55,    53,    56,     8,    55,    55,
+      55,    55,    55,    55,    55,    55,     4,    30,    57,    57,
+      55,     5,    37,    47,    55,    64,    65,    57,    57,    55,
+      62,    13,    13,    55,    55,    55,    55,    44,    55,    64,
+      64,    46,    35,    36,    45,    62,    55,    63,    44,    56,
+      31,    55,    48,    55,    64,    64,    55,    14,    15,    16,
+      17,    18,    67,    20,    45,    55,    55,    46,    38,    39,
+      40,    41,    42,    43,    66,    55,    55,    46,    55,    56,
+      57,    20,    55,    49,    50,    51,    52,    68,    44,    57,
+      55,    46,    55,     5,    55
 };
 
 #define yyerrok		(yyerrstatus = 0)
@@ -1572,13 +2686,19 @@ yyreduce:
   YY_REDUCE_PRINT (yyn);
   switch (yyn)
     {
-        case 6:
+        case 5:
 
 /* Line 1455 of yacc.c  */
-#line 199 "datascript.y"
+#line 1258 "datascript.y"
+    { append_stmt((yyvsp[(1) - (2)].stmt)); ;}
+    break;
+
+  case 6:
+
+/* Line 1455 of yacc.c  */
+#line 1263 "datascript.y"
     {
-          add_table((yyvsp[(5) - (5)].str), (yyvsp[(3) - (5)].str));
-          fprintf(pyout, "%s = pd.read_csv('%s')\n", (yyvsp[(5) - (5)].str), (yyvsp[(3) - (5)].str));
+          (yyval.stmt) = make_stmt_load((yyvsp[(5) - (5)].str), (yyvsp[(3) - (5)].str));
           free((yyvsp[(3) - (5)].str)); free((yyvsp[(5) - (5)].str));
       ;}
     break;
@@ -1586,234 +2706,386 @@ yyreduce:
   case 7:
 
 /* Line 1455 of yacc.c  */
-#line 205 "datascript.y"
+#line 1268 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(4) - (8)].str));
-          require_or_learn_column(t, (yyvsp[(6) - (8)].str));
-          fprintf(pyout, "print(%s[%s['%s'] %s %s])\n", (yyvsp[(4) - (8)].str), (yyvsp[(4) - (8)].str), (yyvsp[(6) - (8)].str), py_op((yyvsp[(7) - (8)].str)), (yyvsp[(8) - (8)].str));
-          free((yyvsp[(4) - (8)].str)); free((yyvsp[(6) - (8)].str)); free((yyvsp[(7) - (8)].str)); free((yyvsp[(8) - (8)].str));
+          (yyval.stmt) = make_stmt_show_filter((yyvsp[(4) - (4)].expr));
       ;}
     break;
 
   case 8:
 
 /* Line 1455 of yacc.c  */
-#line 212 "datascript.y"
+#line 1272 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(4) - (8)].str));
-          require_or_learn_column(t, (yyvsp[(6) - (8)].str));
-          fprintf(pyout, "print(%s[%s['%s'] %s '%s'])\n", (yyvsp[(4) - (8)].str), (yyvsp[(4) - (8)].str), (yyvsp[(6) - (8)].str), py_op((yyvsp[(7) - (8)].str)), (yyvsp[(8) - (8)].str));
-          free((yyvsp[(4) - (8)].str)); free((yyvsp[(6) - (8)].str)); free((yyvsp[(7) - (8)].str)); free((yyvsp[(8) - (8)].str));
+          (yyval.stmt) = make_stmt_choose((yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].slist));
+          free((yyvsp[(3) - (4)].str));
       ;}
     break;
 
   case 9:
 
 /* Line 1455 of yacc.c  */
-#line 219 "datascript.y"
+#line 1277 "datascript.y"
     {
-          int i;
-          DataFrameInfo* t = require_table((yyvsp[(3) - (4)].str));
-          fprintf(pyout, "print(%s[[", (yyvsp[(3) - (4)].str));
-          for (i = 0; i < (yyvsp[(4) - (4)].cols)->count; i++) {
-              require_or_learn_column(t, (yyvsp[(4) - (4)].cols)->items[i]);
-              fprintf(pyout, "'%s'%s", (yyvsp[(4) - (4)].cols)->items[i], (i == (yyvsp[(4) - (4)].cols)->count - 1) ? "" : ", ");
-          }
-          fprintf(pyout, "]])\n");
-          free((yyvsp[(3) - (4)].str));
-          free_col_list((yyvsp[(4) - (4)].cols));
+          (yyval.stmt) = make_stmt_group((yyvsp[(3) - (7)].str), (yyvsp[(5) - (7)].slist), (yyvsp[(6) - (7)].str), (yyvsp[(7) - (7)].str));
+          free((yyvsp[(3) - (7)].str)); free((yyvsp[(6) - (7)].str)); free((yyvsp[(7) - (7)].str));
       ;}
     break;
 
   case 10:
 
 /* Line 1455 of yacc.c  */
-#line 232 "datascript.y"
+#line 1282 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(3) - (7)].str));
-          require_or_learn_column(t, (yyvsp[(5) - (7)].str));
-          require_or_learn_column(t, (yyvsp[(7) - (7)].str));
-          fprintf(pyout, "print(%s.groupby('%s', as_index=False)['%s'].sum())\n", (yyvsp[(3) - (7)].str), (yyvsp[(5) - (7)].str), (yyvsp[(7) - (7)].str));
-          free((yyvsp[(3) - (7)].str)); free((yyvsp[(5) - (7)].str)); free((yyvsp[(7) - (7)].str));
+          (yyval.stmt) = make_stmt_order((yyvsp[(3) - (5)].str), (yyvsp[(5) - (5)].olist));
+          free((yyvsp[(3) - (5)].str));
       ;}
     break;
 
   case 11:
 
 /* Line 1455 of yacc.c  */
-#line 240 "datascript.y"
+#line 1287 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(3) - (5)].str));
-          require_or_learn_column(t, (yyvsp[(5) - (5)].str));
-          fprintf(pyout, "%s = %s.sort_values(by='%s', ascending=True)\n", (yyvsp[(3) - (5)].str), (yyvsp[(3) - (5)].str), (yyvsp[(5) - (5)].str));
-          free((yyvsp[(3) - (5)].str)); free((yyvsp[(5) - (5)].str));
+          (yyval.stmt) = make_stmt_show_table((yyvsp[(3) - (3)].str));
+          free((yyvsp[(3) - (3)].str));
       ;}
     break;
 
   case 12:
 
 /* Line 1455 of yacc.c  */
-#line 247 "datascript.y"
+#line 1292 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(3) - (6)].str));
-          require_or_learn_column(t, (yyvsp[(5) - (6)].str));
-          fprintf(pyout, "%s = %s.sort_values(by='%s', ascending=False)\n", (yyvsp[(3) - (6)].str), (yyvsp[(3) - (6)].str), (yyvsp[(5) - (6)].str));
-          free((yyvsp[(3) - (6)].str)); free((yyvsp[(5) - (6)].str));
+          (yyval.stmt) = make_stmt_show_first((yyvsp[(3) - (4)].str), atoi((yyvsp[(4) - (4)].str)));
+          free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
       ;}
     break;
 
   case 13:
 
 /* Line 1455 of yacc.c  */
-#line 254 "datascript.y"
+#line 1297 "datascript.y"
     {
-          require_table((yyvsp[(3) - (3)].str));
-          fprintf(pyout, "print(%s)\n", (yyvsp[(3) - (3)].str));
-          free((yyvsp[(3) - (3)].str));
+          (yyval.stmt) = make_stmt_show_last((yyvsp[(3) - (4)].str), atoi((yyvsp[(4) - (4)].str)));
+          free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
       ;}
     break;
 
   case 14:
 
 /* Line 1455 of yacc.c  */
-#line 260 "datascript.y"
+#line 1302 "datascript.y"
     {
-          require_table((yyvsp[(3) - (4)].str));
-          fprintf(pyout, "print(%s.head(%s))\n", (yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].str));
-          free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
+          (yyval.stmt) = make_stmt_summarize((yyvsp[(2) - (2)].str));
+          free((yyvsp[(2) - (2)].str));
       ;}
     break;
 
   case 15:
 
 /* Line 1455 of yacc.c  */
-#line 266 "datascript.y"
+#line 1307 "datascript.y"
     {
-          require_table((yyvsp[(3) - (4)].str));
-          fprintf(pyout, "print(%s.tail(%s))\n", (yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].str));
-          free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
+          (yyval.stmt) = make_stmt_rename((yyvsp[(3) - (6)].str), (yyvsp[(4) - (6)].str), (yyvsp[(6) - (6)].str));
+          free((yyvsp[(3) - (6)].str)); free((yyvsp[(4) - (6)].str)); free((yyvsp[(6) - (6)].str));
       ;}
     break;
 
   case 16:
 
 /* Line 1455 of yacc.c  */
-#line 272 "datascript.y"
+#line 1312 "datascript.y"
     {
-          require_table((yyvsp[(2) - (2)].str));
-          fprintf(pyout, "print(%s.describe(include='all'))\n", (yyvsp[(2) - (2)].str));
-          free((yyvsp[(2) - (2)].str));
+          (yyval.stmt) = make_stmt_remove((yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].str));
+          free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
       ;}
     break;
 
   case 17:
 
 /* Line 1455 of yacc.c  */
-#line 278 "datascript.y"
+#line 1317 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(3) - (6)].str));
-          require_or_learn_column(t, (yyvsp[(4) - (6)].str));
-          if (t->col_count > 0 && has_column(t, (yyvsp[(6) - (6)].str))) {
-              fprintf(stderr, "Semantic Error (line %d): target column '%s' already exists in dataframe '%s'\n", yylineno, (yyvsp[(6) - (6)].str), (yyvsp[(3) - (6)].str));
-              exit(1);
-          }
-          remove_column(t, (yyvsp[(4) - (6)].str));
-          add_column(t, (yyvsp[(6) - (6)].str));
-          fprintf(pyout, "%s = %s.rename(columns={'%s': '%s'})\n", (yyvsp[(3) - (6)].str), (yyvsp[(3) - (6)].str), (yyvsp[(4) - (6)].str), (yyvsp[(6) - (6)].str));
-          free((yyvsp[(3) - (6)].str)); free((yyvsp[(4) - (6)].str)); free((yyvsp[(6) - (6)].str));
+          (yyval.stmt) = make_stmt_save((yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str));
+          free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
       ;}
     break;
 
   case 18:
 
 /* Line 1455 of yacc.c  */
-#line 291 "datascript.y"
+#line 1322 "datascript.y"
     {
-          DataFrameInfo* t = require_table((yyvsp[(3) - (4)].str));
-          require_or_learn_column(t, (yyvsp[(4) - (4)].str));
-          remove_column(t, (yyvsp[(4) - (4)].str));
-          fprintf(pyout, "%s = %s.drop(columns=['%s'])\n", (yyvsp[(3) - (4)].str), (yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].str));
-          free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
+          (yyval.stmt) = make_stmt_join((yyvsp[(2) - (14)].str), (yyvsp[(4) - (14)].str), (yyvsp[(6) - (14)].str), (yyvsp[(8) - (14)].str), (yyvsp[(10) - (14)].str), (yyvsp[(12) - (14)].str), (yyvsp[(14) - (14)].str));
+          free((yyvsp[(2) - (14)].str)); free((yyvsp[(4) - (14)].str)); free((yyvsp[(6) - (14)].str)); free((yyvsp[(8) - (14)].str)); free((yyvsp[(10) - (14)].str)); free((yyvsp[(12) - (14)].str)); free((yyvsp[(14) - (14)].str));
       ;}
     break;
 
   case 19:
 
 /* Line 1455 of yacc.c  */
-#line 299 "datascript.y"
+#line 1327 "datascript.y"
     {
-          require_table((yyvsp[(4) - (5)].str));
-          fprintf(pyout, "%s.to_csv('%s', index=False)\n", (yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str));
-          free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
+          (yyval.stmt) = make_stmt_limit((yyvsp[(2) - (3)].str), atoi((yyvsp[(3) - (3)].str)));
+          free((yyvsp[(2) - (3)].str)); free((yyvsp[(3) - (3)].str));
       ;}
     break;
 
   case 20:
 
 /* Line 1455 of yacc.c  */
-#line 308 "datascript.y"
+#line 1332 "datascript.y"
     {
-          (yyval.cols) = make_col_list((yyvsp[(1) - (1)].str));
-          free((yyvsp[(1) - (1)].str));
+          (yyval.stmt) = make_stmt_offset((yyvsp[(2) - (3)].str), atoi((yyvsp[(3) - (3)].str)));
+          free((yyvsp[(2) - (3)].str)); free((yyvsp[(3) - (3)].str));
       ;}
     break;
 
   case 21:
 
 /* Line 1455 of yacc.c  */
-#line 313 "datascript.y"
+#line 1337 "datascript.y"
     {
-          (yyval.cols) = append_col((yyvsp[(1) - (3)].cols), (yyvsp[(3) - (3)].str));
-          free((yyvsp[(3) - (3)].str));
+          (yyval.stmt) = make_stmt_compute((yyvsp[(2) - (9)].str), (yyvsp[(3) - (9)].str), (yyvsp[(5) - (9)].str), (yyvsp[(7) - (9)].str), (yyvsp[(8) - (9)].str), (yyvsp[(9) - (9)].str));
+          free((yyvsp[(2) - (9)].str)); free((yyvsp[(3) - (9)].str)); free((yyvsp[(5) - (9)].str)); free((yyvsp[(7) - (9)].str)); free((yyvsp[(8) - (9)].str)); free((yyvsp[(9) - (9)].str));
       ;}
     break;
 
   case 22:
 
 /* Line 1455 of yacc.c  */
-#line 320 "datascript.y"
-    { (yyval.str) = strdup(">"); ;}
+#line 1345 "datascript.y"
+    {
+          (yyval.slist) = make_str_list((yyvsp[(1) - (1)].str));
+          free((yyvsp[(1) - (1)].str));
+      ;}
     break;
 
   case 23:
 
 /* Line 1455 of yacc.c  */
-#line 321 "datascript.y"
-    { (yyval.str) = strdup("<"); ;}
+#line 1350 "datascript.y"
+    {
+          (yyval.slist) = append_str_list((yyvsp[(1) - (3)].slist), (yyvsp[(3) - (3)].str));
+          free((yyvsp[(3) - (3)].str));
+      ;}
     break;
 
   case 24:
 
 /* Line 1455 of yacc.c  */
-#line 322 "datascript.y"
-    { (yyval.str) = strdup(">="); ;}
+#line 1358 "datascript.y"
+    {
+          (yyval.olist) = make_order_spec_list((yyvsp[(1) - (1)].str), 0);
+          free((yyvsp[(1) - (1)].str));
+      ;}
     break;
 
   case 25:
 
 /* Line 1455 of yacc.c  */
-#line 323 "datascript.y"
-    { (yyval.str) = strdup("<="); ;}
+#line 1363 "datascript.y"
+    {
+          (yyval.olist) = make_order_spec_list((yyvsp[(1) - (2)].str), 1);
+          free((yyvsp[(1) - (2)].str));
+      ;}
     break;
 
   case 26:
 
 /* Line 1455 of yacc.c  */
-#line 324 "datascript.y"
-    { (yyval.str) = strdup("!="); ;}
+#line 1368 "datascript.y"
+    {
+          (yyval.olist) = append_order_spec((yyvsp[(1) - (3)].olist), (yyvsp[(3) - (3)].str), 0);
+          free((yyvsp[(3) - (3)].str));
+      ;}
     break;
 
   case 27:
 
 /* Line 1455 of yacc.c  */
-#line 325 "datascript.y"
-    { (yyval.str) = strdup("=="); ;}
+#line 1373 "datascript.y"
+    {
+          (yyval.olist) = append_order_spec((yyvsp[(1) - (4)].olist), (yyvsp[(3) - (4)].str), 1);
+          free((yyvsp[(3) - (4)].str));
+      ;}
+    break;
+
+  case 28:
+
+/* Line 1455 of yacc.c  */
+#line 1381 "datascript.y"
+    {
+          (yyval.expr) = (yyvsp[(1) - (1)].expr);
+      ;}
+    break;
+
+  case 29:
+
+/* Line 1455 of yacc.c  */
+#line 1385 "datascript.y"
+    {
+          (yyval.expr) = (yyvsp[(2) - (3)].expr);
+      ;}
+    break;
+
+  case 30:
+
+/* Line 1455 of yacc.c  */
+#line 1389 "datascript.y"
+    {
+          (yyval.expr) = make_expr_bin(EXPR_AND, (yyvsp[(1) - (3)].expr), (yyvsp[(3) - (3)].expr));
+      ;}
+    break;
+
+  case 31:
+
+/* Line 1455 of yacc.c  */
+#line 1393 "datascript.y"
+    {
+          (yyval.expr) = make_expr_bin(EXPR_OR, (yyvsp[(1) - (3)].expr), (yyvsp[(3) - (3)].expr));
+      ;}
+    break;
+
+  case 32:
+
+/* Line 1455 of yacc.c  */
+#line 1397 "datascript.y"
+    {
+          (yyval.expr) = make_expr_not((yyvsp[(2) - (2)].expr));
+      ;}
+    break;
+
+  case 33:
+
+/* Line 1455 of yacc.c  */
+#line 1404 "datascript.y"
+    {
+          (yyval.expr) = make_expr_compare((yyvsp[(1) - (5)].str), (yyvsp[(3) - (5)].str), (yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str), 0);
+          free((yyvsp[(1) - (5)].str)); free((yyvsp[(3) - (5)].str)); free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
+      ;}
+    break;
+
+  case 34:
+
+/* Line 1455 of yacc.c  */
+#line 1409 "datascript.y"
+    {
+          (yyval.expr) = make_expr_compare((yyvsp[(1) - (5)].str), (yyvsp[(3) - (5)].str), (yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str), 1);
+          free((yyvsp[(1) - (5)].str)); free((yyvsp[(3) - (5)].str)); free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
+      ;}
+    break;
+
+  case 35:
+
+/* Line 1455 of yacc.c  */
+#line 1416 "datascript.y"
+    { (yyval.str) = xstrdup(">"); ;}
+    break;
+
+  case 36:
+
+/* Line 1455 of yacc.c  */
+#line 1417 "datascript.y"
+    { (yyval.str) = xstrdup("<"); ;}
+    break;
+
+  case 37:
+
+/* Line 1455 of yacc.c  */
+#line 1418 "datascript.y"
+    { (yyval.str) = xstrdup(">="); ;}
+    break;
+
+  case 38:
+
+/* Line 1455 of yacc.c  */
+#line 1419 "datascript.y"
+    { (yyval.str) = xstrdup("<="); ;}
+    break;
+
+  case 39:
+
+/* Line 1455 of yacc.c  */
+#line 1420 "datascript.y"
+    { (yyval.str) = xstrdup("!="); ;}
+    break;
+
+  case 40:
+
+/* Line 1455 of yacc.c  */
+#line 1421 "datascript.y"
+    { (yyval.str) = xstrdup("=="); ;}
+    break;
+
+  case 41:
+
+/* Line 1455 of yacc.c  */
+#line 1425 "datascript.y"
+    { (yyval.str) = xstrdup("sum"); ;}
+    break;
+
+  case 42:
+
+/* Line 1455 of yacc.c  */
+#line 1426 "datascript.y"
+    { (yyval.str) = xstrdup("count"); ;}
+    break;
+
+  case 43:
+
+/* Line 1455 of yacc.c  */
+#line 1427 "datascript.y"
+    { (yyval.str) = xstrdup("avg"); ;}
+    break;
+
+  case 44:
+
+/* Line 1455 of yacc.c  */
+#line 1428 "datascript.y"
+    { (yyval.str) = xstrdup("min"); ;}
+    break;
+
+  case 45:
+
+/* Line 1455 of yacc.c  */
+#line 1429 "datascript.y"
+    { (yyval.str) = xstrdup("max"); ;}
+    break;
+
+  case 46:
+
+/* Line 1455 of yacc.c  */
+#line 1433 "datascript.y"
+    { (yyval.str) = xstrdup("+"); ;}
+    break;
+
+  case 47:
+
+/* Line 1455 of yacc.c  */
+#line 1434 "datascript.y"
+    { (yyval.str) = xstrdup("-"); ;}
+    break;
+
+  case 48:
+
+/* Line 1455 of yacc.c  */
+#line 1435 "datascript.y"
+    { (yyval.str) = xstrdup("*"); ;}
+    break;
+
+  case 49:
+
+/* Line 1455 of yacc.c  */
+#line 1436 "datascript.y"
+    { (yyval.str) = xstrdup("/"); ;}
     break;
 
 
 
 /* Line 1455 of yacc.c  */
-#line 1817 "datascript.tab.c"
+#line 3089 "datascript.tab.c"
       default: break;
     }
   YY_SYMBOL_PRINT ("-> $$ =", yyr1[yyn], &yyval, &yyloc);
@@ -2025,55 +3297,106 @@ yyreturn:
 
 
 /* Line 1675 of yacc.c  */
-#line 328 "datascript.y"
+#line 1439 "datascript.y"
 
 
 void yyerror(const char *s)
 {
-    fprintf(stderr, "Syntax Error (line %d): %s\n", yylineno, s);
+    fprintf(stderr, "Syntax Error (line %d, col %d): %s\n", yylineno, yycolumn, s);
+}
+
+static void print_usage(const char* prog)
+{
+    fprintf(stderr, "Usage: %s [--emit-ast] [--emit-ir] [--check-only] [--opt-level N] <input.ds> [output.py|-]\n", prog);
 }
 
 int main(int argc, char** argv)
 {
     FILE* in = NULL;
+    const char* input_path = NULL;
+    const char* output_path = "-";
+    int i;
 
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "Usage: %s <input.ds> [output.py|-]\n", argv[0]);
-        fprintf(stderr, "  output.py : write generated python to file\n");
-        fprintf(stderr, "  -         : print generated python to terminal\n");
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--emit-ast") == 0) {
+            flag_emit_ast = 1;
+        } else if (strcmp(argv[i], "--emit-ir") == 0) {
+            flag_emit_ir = 1;
+        } else if (strcmp(argv[i], "--check-only") == 0) {
+            flag_check_only = 1;
+        } else if (strcmp(argv[i], "--opt-level") == 0) {
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                return 1;
+            }
+            opt_level = atoi(argv[++i]);
+            if (opt_level < 0) opt_level = 0;
+        } else if (!input_path) {
+            input_path = argv[i];
+        } else if (strcmp(output_path, "-") == 0) {
+            output_path = argv[i];
+        } else {
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (!input_path) {
+        print_usage(argv[0]);
         return 1;
     }
 
-    in = fopen(argv[1], "r");
+    in = fopen(input_path, "r");
     if (!in) {
         perror("Cannot open input script");
         return 1;
     }
 
-    if (argc == 3 && strcmp(argv[2], "-") != 0) {
-        pyout = fopen(argv[2], "w");
-        if (!pyout) {
-            perror("Cannot open output file");
-            fclose(in);
-            return 1;
-        }
-    } else {
-        pyout = stdout;
+    yyin = in;
+
+    if (yyparse() != 0) {
+        fclose(in);
+        cleanup_program();
+        fprintf(stderr, "Compilation failed.\n");
+        return 1;
     }
 
-    yyin = in;
-    emit_header();
+    semantic_check_program();
+    optimize_program();
 
-    if (yyparse() == 0) {
+    if (flag_emit_ast) {
+        emit_ast();
+    }
+    if (flag_emit_ir) {
+        emit_ir();
+    }
+
+    if (!flag_check_only) {
+        if (strcmp(output_path, "-") != 0) {
+            pyout = fopen(output_path, "w");
+            if (!pyout) {
+                perror("Cannot open output file");
+                fclose(in);
+                cleanup_program();
+                return 1;
+            }
+        } else {
+            pyout = stdout;
+        }
+
+        emit_python_program();
+
         if (pyout != stdout) {
-            printf("Compilation successful. Python code written to %s\n", argv[2]);
+            fclose(pyout);
+            pyout = NULL;
+            printf("Compilation successful. Python code written to %s\n", output_path);
         }
     } else {
-        fprintf(stderr, "Compilation failed.\n");
+        printf("Check successful. No code emitted.\n");
     }
 
     fclose(in);
-    if (pyout != stdout) fclose(pyout);
+    cleanup_program();
     return 0;
 }
 

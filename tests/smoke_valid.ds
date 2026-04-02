@@ -1,0 +1,15 @@
+LOAD FILE "a.csv" AS a
+LOAD FILE "b.csv" AS b
+SHOW ROWS WHERE a.id >= 10 AND NOT (a.city == "LA")
+CHOOSE COLUMNS a id,city
+GROUP BY a BY city COUNT id
+ORDER BY a BY city DESC, id
+JOIN a WITH b ON a.id = b.id AS joined
+COMPUTE a score = a.id + 5
+LIMIT a 3
+OFFSET a 1
+SHOW TABLE a
+SHOW FIRST a 2
+SHOW LAST a 2
+SUMMARIZE a
+SAVE TO FILE a "a_out.csv"
