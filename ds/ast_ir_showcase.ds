@@ -1,0 +1,5 @@
+LOAD FILE "data/symbol_table.csv" AS sym
+SHOW ROWS WHERE sym.scope == "global" OR sym.type == "int"
+CHOOSE COLUMNS sym variable,type,scope,memory_address
+ORDER BY sym BY variable
+SHOW TABLE sym

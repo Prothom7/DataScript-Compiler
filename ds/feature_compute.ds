@@ -1,0 +1,3 @@
+LOAD FILE "data/token_table.csv" AS tok
+COMPUTE tok weight = tok.line_number * 2
+SHOW TABLE tok

@@ -1,2 +1,0 @@
-LOAD FILE "x.csv" AS x
-@

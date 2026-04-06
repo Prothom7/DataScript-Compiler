@@ -104,7 +104,7 @@ typedef union YYSTYPE
 {
 
 /* Line 1676 of yacc.c  */
-#line 1215 "datascript.y"
+#line 1358 "datascript.y"
 
     char* str;
     StrList* slist;

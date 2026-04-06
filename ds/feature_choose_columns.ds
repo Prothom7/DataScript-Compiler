@@ -1,0 +1,2 @@
+LOAD FILE "data/token_table.csv" AS tok
+CHOOSE COLUMNS tok token_type,lexeme,line_number

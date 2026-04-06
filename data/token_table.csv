@@ -1,0 +1,12 @@
+token_type,lexeme,line_number
+KEYWORD,int,1
+IDENTIFIER,x,1
+ASSIGN,=,1
+NUMBER,42,1
+SEMICOLON,;,1
+KEYWORD,if,3
+LPAREN,(,3
+IDENTIFIER,x,3
+GT,>,3
+NUMBER,0,3
+RPAREN,),3

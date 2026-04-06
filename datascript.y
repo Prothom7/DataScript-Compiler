@@ -934,95 +934,238 @@ static void emit_ast_expr(FILE* out, Expr* e)
     }
 }
 
+static void ast_indent(int depth)
+{
+    int i;
+    for (i = 0; i < depth; i++) {
+        fprintf(stdout, "  ");
+    }
+}
+
+static void emit_ast_expr_tree(Expr* e, int depth)
+{
+    if (!e) {
+        ast_indent(depth);
+        fprintf(stdout, "- <empty expr>\n");
+        return;
+    }
+
+    switch (e->kind) {
+        case EXPR_COMPARE:
+            ast_indent(depth);
+            fprintf(stdout, "- COMPARE\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- table: %s\n", e->as.cmp.table);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- column: %s\n", e->as.cmp.column);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- op: %s\n", e->as.cmp.op);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- value: %s%s%s\n", e->as.cmp.is_string ? "\"" : "", e->as.cmp.value, e->as.cmp.is_string ? "\"" : "");
+            break;
+        case EXPR_AND:
+            ast_indent(depth);
+            fprintf(stdout, "- AND\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- left\n");
+            emit_ast_expr_tree(e->as.bin.left, depth + 2);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- right\n");
+            emit_ast_expr_tree(e->as.bin.right, depth + 2);
+            break;
+        case EXPR_OR:
+            ast_indent(depth);
+            fprintf(stdout, "- OR\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- left\n");
+            emit_ast_expr_tree(e->as.bin.left, depth + 2);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- right\n");
+            emit_ast_expr_tree(e->as.bin.right, depth + 2);
+            break;
+        case EXPR_NOT:
+            ast_indent(depth);
+            fprintf(stdout, "- NOT\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- child\n");
+            emit_ast_expr_tree(e->as.unary, depth + 2);
+            break;
+        default:
+            ast_indent(depth);
+            fprintf(stdout, "- <expr?>\n");
+            break;
+    }
+}
+
 static void emit_ast(void)
 {
     int i;
     int j;
     fprintf(stdout, "AST:\n");
+    fprintf(stdout, "- PROGRAM\n");
     for (i = 0; i < stmt_count; i++) {
         Stmt* s = stmts[i];
-        fprintf(stdout, "  [%d] ", i + 1);
+        ast_indent(1);
+        fprintf(stdout, "- STATEMENT[%d]\n", i + 1);
         switch (s->kind) {
             case STMT_LOAD:
-                fprintf(stdout, "LOAD file='%s' AS %s\n", s->as.load.file, s->as.load.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: LOAD\n");
+                ast_indent(2);
+                fprintf(stdout, "- file: %s\n", s->as.load.file);
+                ast_indent(2);
+                fprintf(stdout, "- as: %s\n", s->as.load.table);
                 break;
             case STMT_SHOW_FILTER:
-                fprintf(stdout, "SHOW ROWS WHERE ");
-                emit_ast_expr(stdout, s->as.show_filter.where);
-                fprintf(stdout, "\n");
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_FILTER\n");
+                ast_indent(2);
+                fprintf(stdout, "- where\n");
+                emit_ast_expr_tree(s->as.show_filter.where, 3);
                 break;
             case STMT_CHOOSE:
-                fprintf(stdout, "CHOOSE COLUMNS %s ", s->as.choose.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: CHOOSE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.choose.table);
+                ast_indent(2);
+                fprintf(stdout, "- columns\n");
                 for (j = 0; j < s->as.choose.cols->count; j++) {
-                    fprintf(stdout, "%s%s", s->as.choose.cols->items[j], (j + 1 == s->as.choose.cols->count) ? "" : ",");
+                    ast_indent(3);
+                    fprintf(stdout, "- %s\n", s->as.choose.cols->items[j]);
                 }
-                fprintf(stdout, "\n");
                 break;
             case STMT_GROUP:
-                fprintf(stdout, "GROUP BY %s KEYS=", s->as.group.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: GROUP\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.group.table);
+                ast_indent(2);
+                fprintf(stdout, "- keys\n");
                 for (j = 0; j < s->as.group.keys->count; j++) {
-                    fprintf(stdout, "%s%s", s->as.group.keys->items[j], (j + 1 == s->as.group.keys->count) ? "" : ",");
+                    ast_indent(3);
+                    fprintf(stdout, "- %s\n", s->as.group.keys->items[j]);
                 }
-                fprintf(stdout, " AGG=%s(%s)\n", s->as.group.agg, s->as.group.value_col);
+                ast_indent(2);
+                fprintf(stdout, "- agg: %s\n", s->as.group.agg);
+                ast_indent(2);
+                fprintf(stdout, "- value_col: %s\n", s->as.group.value_col);
                 break;
             case STMT_ORDER:
-                fprintf(stdout, "ORDER BY %s KEYS=", s->as.order.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: ORDER\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.order.table);
+                ast_indent(2);
+                fprintf(stdout, "- keys\n");
                 for (j = 0; j < s->as.order.specs->count; j++) {
-                    fprintf(stdout, "%s %s%s",
+                    ast_indent(3);
+                    fprintf(stdout, "- %s (%s)\n",
                         s->as.order.specs->items[j].column,
-                        s->as.order.specs->items[j].descending ? "DESC" : "ASC",
-                        (j + 1 == s->as.order.specs->count) ? "" : ",");
+                        s->as.order.specs->items[j].descending ? "DESC" : "ASC");
                 }
-                fprintf(stdout, "\n");
                 break;
             case STMT_SHOW_TABLE:
-                fprintf(stdout, "SHOW TABLE %s\n", s->as.show_table.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_TABLE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.show_table.table);
                 break;
             case STMT_SHOW_FIRST:
-                fprintf(stdout, "SHOW FIRST %s %d\n", s->as.show_n.table, s->as.show_n.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_FIRST\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.show_n.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.show_n.n);
                 break;
             case STMT_SHOW_LAST:
-                fprintf(stdout, "SHOW LAST %s %d\n", s->as.show_n.table, s->as.show_n.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_LAST\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.show_n.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.show_n.n);
                 break;
             case STMT_SUMMARIZE:
-                fprintf(stdout, "SUMMARIZE %s\n", s->as.summarize.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SUMMARIZE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.summarize.table);
                 break;
             case STMT_RENAME:
-                fprintf(stdout, "RENAME COLUMN %s %s=%s\n", s->as.rename.table, s->as.rename.old_name, s->as.rename.new_name);
+                ast_indent(2);
+                fprintf(stdout, "- kind: RENAME\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.rename.table);
+                ast_indent(2);
+                fprintf(stdout, "- old_name: %s\n", s->as.rename.old_name);
+                ast_indent(2);
+                fprintf(stdout, "- new_name: %s\n", s->as.rename.new_name);
                 break;
             case STMT_REMOVE:
-                fprintf(stdout, "REMOVE COLUMN %s %s\n", s->as.remove.table, s->as.remove.column);
+                ast_indent(2);
+                fprintf(stdout, "- kind: REMOVE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.remove.table);
+                ast_indent(2);
+                fprintf(stdout, "- column: %s\n", s->as.remove.column);
                 break;
             case STMT_SAVE:
-                fprintf(stdout, "SAVE TO FILE %s '%s'\n", s->as.save.table, s->as.save.file);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SAVE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.save.table);
+                ast_indent(2);
+                fprintf(stdout, "- file: %s\n", s->as.save.file);
                 break;
             case STMT_JOIN:
-                fprintf(stdout, "JOIN %s WITH %s ON %s.%s=%s.%s AS %s\n",
-                    s->as.join.left_table,
-                    s->as.join.right_table,
-                    s->as.join.left_on_table,
-                    s->as.join.left_on_col,
-                    s->as.join.right_on_table,
-                    s->as.join.right_on_col,
-                    s->as.join.out_table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: JOIN\n");
+                ast_indent(2);
+                fprintf(stdout, "- left_table: %s\n", s->as.join.left_table);
+                ast_indent(2);
+                fprintf(stdout, "- right_table: %s\n", s->as.join.right_table);
+                ast_indent(2);
+                fprintf(stdout, "- left_on: %s.%s\n", s->as.join.left_on_table, s->as.join.left_on_col);
+                ast_indent(2);
+                fprintf(stdout, "- right_on: %s.%s\n", s->as.join.right_on_table, s->as.join.right_on_col);
+                ast_indent(2);
+                fprintf(stdout, "- out_table: %s\n", s->as.join.out_table);
                 break;
             case STMT_LIMIT:
-                fprintf(stdout, "LIMIT %s %d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: LIMIT\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.limit_or_offset.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.limit_or_offset.n);
                 break;
             case STMT_OFFSET:
-                fprintf(stdout, "OFFSET %s %d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: OFFSET\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.limit_or_offset.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.limit_or_offset.n);
                 break;
             case STMT_COMPUTE:
-                fprintf(stdout, "COMPUTE %s %s=%s.%s%s%s\n",
-                    s->as.compute.table,
-                    s->as.compute.new_col,
-                    s->as.compute.src_table,
-                    s->as.compute.src_col,
-                    s->as.compute.op,
-                    s->as.compute.number);
+                ast_indent(2);
+                fprintf(stdout, "- kind: COMPUTE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.compute.table);
+                ast_indent(2);
+                fprintf(stdout, "- new_col: %s\n", s->as.compute.new_col);
+                ast_indent(2);
+                fprintf(stdout, "- src: %s.%s\n", s->as.compute.src_table, s->as.compute.src_col);
+                ast_indent(2);
+                fprintf(stdout, "- op: %s\n", s->as.compute.op);
+                ast_indent(2);
+                fprintf(stdout, "- number: %s\n", s->as.compute.number);
                 break;
             default:
-                fprintf(stdout, "<unknown statement>\n");
+                ast_indent(2);
+                fprintf(stdout, "- kind: <unknown statement>\n");
                 break;
         }
     }

@@ -1,0 +1,2 @@
+LOAD FILE "data/token_table.csv" AS tok
+OFFSET tok 3

@@ -1,0 +1,3 @@
+LOAD FILE "data/token_table.csv" AS tok
+ORDER BY tok BY line_number DESC
+SHOW TABLE tok

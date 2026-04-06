@@ -1,0 +1,8 @@
+instruction_no,op,arg1,arg2,result
+1,assign,10,,t1
+2,mul,t1,2,t2
+3,add,t2,5,t3
+4,cmp_gt,t3,20,t4
+5,if_false_goto,t4,,L1
+6,assign,t3,,x
+7,label,,,L1

@@ -1,92 +1,115 @@
-# DataScript Compiler
+# DataScript Run Guide (Windows Command Prompt)
 
-DataScript is a DSL compiler that transpiles table-oriented scripts into Python pandas code.
+This file contains only Windows Command Prompt (`cmd`) commands to start the compiler and run each scenario in `ds`.
 
-## Highlights
+## 1. Open project folder
 
-- Lexer + parser implemented with Flex and Bison
-- AST-based pipeline (parse -> semantic analysis -> optional IR/AST emit -> codegen)
-- Semantic checks:
-  - dataframe declaration/usage
-  - duplicate dataframe names
-  - simple column tracking
-  - basic type consistency for string/number comparisons
-- Rich WHERE expressions:
-  - `AND`, `OR`, `NOT`, parentheses
-- Extended operations:
-  - `JOIN ... WITH ... ON ... AS ...`
-  - `GROUP BY` with `SUM|COUNT|AVG|MIN|MAX`
-  - multi-column `ORDER BY` with per-column `DESC`
-  - `LIMIT`, `OFFSET`
-  - derived numeric columns via `COMPUTE`
+From Command Prompt, go to project root:
 
-## Build (macOS/Linux)
+```bat
+cd /d "d:\Files\Academic\3-2\Compiler Project"
+```
 
-```bash
+## 2. Build/start the compiler
+
+Run these commands to create `datascript.exe`:
+
+```bat
 bison -d datascript.y
 flex datascript.l
-cc lex.yy.c datascript.tab.c -o datascript
+g++ lex.yy.c datascript.tab.c -o datascript.exe
 ```
 
-Note: On macOS you typically do **not** link `-lfl`.
+## 3. Generate CSV data required by scenarios
 
-## Usage
-
-```bash
-./datascript [--emit-ast] [--emit-ir] [--check-only] [--opt-level N] <input.ds> [output.py|-]
+```bat
+python scripts/generate_compiler_csvs.py
 ```
 
-- `--emit-ast`: print parsed AST summary
-- `--emit-ir`: print lowered IR-like plan summary
-- `--check-only`: run parse + semantic analysis without codegen
-- `--opt-level N`: optimization level placeholder (`N>=0`)
+## 4. Run each feature scenario (`ds`)
 
-## Example
+Filter:
 
-Input (`examples/demo.ds`):
-
-```text
-LOAD FILE "sales.csv" AS s
-SHOW ROWS WHERE s.region == "East" AND s.amount >= 100
-CHOOSE COLUMNS s region,amount
-GROUP BY s BY region SUM amount
-ORDER BY s BY region DESC, amount
-COMPUTE s discounted = s.amount * 0.9
-LIMIT s 5
-OFFSET s 2
-SUMMARIZE s
-SAVE TO FILE s "out.csv"
+```bat
+datascript.exe ds\feature_filter.ds -
 ```
 
-Compile:
+Choose columns:
 
-```bash
-./datascript --emit-ast --emit-ir examples/demo.ds generated.py
+```bat
+datascript.exe ds\feature_choose_columns.ds -
 ```
 
-## DSL Snippets
+Group by count:
 
-- `LOAD FILE "f.csv" AS df`
-- `SHOW ROWS WHERE df.col >= 10`
-- `SHOW ROWS WHERE NOT (df.city == "LA" OR df.city == "NY")`
-- `CHOOSE COLUMNS df c1,c2,c3`
-- `GROUP BY df BY c1,c2 AVG c3`
-- `ORDER BY df BY c1 DESC, c2`
-- `JOIN left WITH right ON left.id = right.customer_id AS merged`
-- `COMPUTE df revenue = df.price * 10`
-- `LIMIT df 20`
-- `OFFSET df 100`
+```bat
+datascript.exe ds\feature_groupby_count.ds -
+```
 
-## Project Structure
+Order by:
 
-- `datascript.l`: lexer/tokenization rules
-- `datascript.y`: grammar, AST types, semantic analysis, code generation
-- `examples/`: sample DataScript programs
-- `tests/`: smoke tests
+```bat
+datascript.exe ds\feature_orderby.ds -
+```
 
-## Future Roadmap
+Compute:
 
-- Better optimization passes (`predicate pushdown`, `projection pruning`)
-- Null predicates (`IS NULL`, `IS NOT NULL`)
-- Source-map style DSL->Python line mapping
-- SQL backend in addition to pandas
+```bat
+datascript.exe ds\feature_compute.ds -
+```
+
+Limit:
+
+```bat
+datascript.exe ds\feature_limit.ds -
+```
+
+Offset:
+
+```bat
+datascript.exe ds\feature_offset.ds -
+```
+
+Summarize:
+
+```bat
+datascript.exe ds\feature_summarize.ds -
+```
+
+Save to CSV:
+
+```bat
+datascript.exe ds\feature_save.ds -
+```
+
+Combined full showcase:
+
+```bat
+datascript.exe ds\features_showcase.ds -
+```
+
+## 5. Run AST + IR scenario from `.ds`
+
+```bat
+datascript.exe --emit-ast --emit-ir ds\ast_ir_showcase.ds -
+```
+
+## 6. Run error scenarios from `.ds`
+
+Lexical error:
+
+```bat
+datascript.exe --check-only ds\error_lexical.ds
+```
+
+Syntax error:
+
+```bat
+datascript.exe --check-only ds\error_syntax.ds
+```
+
+Semantic error:
+
+```bat
+datascript.exe --check-only ds\error_semantic.ds
+```

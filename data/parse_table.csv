@@ -1,0 +1,7 @@
+non_terminal,lookahead,production_rule,action
+Stmt,IDENTIFIER,Stmt -> IDENTIFIER ASSIGN Expr,shift
+Stmt,IF,Stmt -> IF LPAREN Expr RPAREN Block,shift
+Expr,IDENTIFIER,Expr -> Term ExprPrime,predict
+ExprPrime,PLUS,ExprPrime -> PLUS Term ExprPrime,predict
+ExprPrime,RPAREN,ExprPrime -> epsilon,reduce
+Term,NUMBER,Term -> Factor TermPrime,predict

@@ -1005,95 +1005,238 @@ static void emit_ast_expr(FILE* out, Expr* e)
     }
 }
 
+static void ast_indent(int depth)
+{
+    int i;
+    for (i = 0; i < depth; i++) {
+        fprintf(stdout, "  ");
+    }
+}
+
+static void emit_ast_expr_tree(Expr* e, int depth)
+{
+    if (!e) {
+        ast_indent(depth);
+        fprintf(stdout, "- <empty expr>\n");
+        return;
+    }
+
+    switch (e->kind) {
+        case EXPR_COMPARE:
+            ast_indent(depth);
+            fprintf(stdout, "- COMPARE\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- table: %s\n", e->as.cmp.table);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- column: %s\n", e->as.cmp.column);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- op: %s\n", e->as.cmp.op);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- value: %s%s%s\n", e->as.cmp.is_string ? "\"" : "", e->as.cmp.value, e->as.cmp.is_string ? "\"" : "");
+            break;
+        case EXPR_AND:
+            ast_indent(depth);
+            fprintf(stdout, "- AND\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- left\n");
+            emit_ast_expr_tree(e->as.bin.left, depth + 2);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- right\n");
+            emit_ast_expr_tree(e->as.bin.right, depth + 2);
+            break;
+        case EXPR_OR:
+            ast_indent(depth);
+            fprintf(stdout, "- OR\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- left\n");
+            emit_ast_expr_tree(e->as.bin.left, depth + 2);
+            ast_indent(depth + 1);
+            fprintf(stdout, "- right\n");
+            emit_ast_expr_tree(e->as.bin.right, depth + 2);
+            break;
+        case EXPR_NOT:
+            ast_indent(depth);
+            fprintf(stdout, "- NOT\n");
+            ast_indent(depth + 1);
+            fprintf(stdout, "- child\n");
+            emit_ast_expr_tree(e->as.unary, depth + 2);
+            break;
+        default:
+            ast_indent(depth);
+            fprintf(stdout, "- <expr?>\n");
+            break;
+    }
+}
+
 static void emit_ast(void)
 {
     int i;
     int j;
     fprintf(stdout, "AST:\n");
+    fprintf(stdout, "- PROGRAM\n");
     for (i = 0; i < stmt_count; i++) {
         Stmt* s = stmts[i];
-        fprintf(stdout, "  [%d] ", i + 1);
+        ast_indent(1);
+        fprintf(stdout, "- STATEMENT[%d]\n", i + 1);
         switch (s->kind) {
             case STMT_LOAD:
-                fprintf(stdout, "LOAD file='%s' AS %s\n", s->as.load.file, s->as.load.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: LOAD\n");
+                ast_indent(2);
+                fprintf(stdout, "- file: %s\n", s->as.load.file);
+                ast_indent(2);
+                fprintf(stdout, "- as: %s\n", s->as.load.table);
                 break;
             case STMT_SHOW_FILTER:
-                fprintf(stdout, "SHOW ROWS WHERE ");
-                emit_ast_expr(stdout, s->as.show_filter.where);
-                fprintf(stdout, "\n");
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_FILTER\n");
+                ast_indent(2);
+                fprintf(stdout, "- where\n");
+                emit_ast_expr_tree(s->as.show_filter.where, 3);
                 break;
             case STMT_CHOOSE:
-                fprintf(stdout, "CHOOSE COLUMNS %s ", s->as.choose.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: CHOOSE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.choose.table);
+                ast_indent(2);
+                fprintf(stdout, "- columns\n");
                 for (j = 0; j < s->as.choose.cols->count; j++) {
-                    fprintf(stdout, "%s%s", s->as.choose.cols->items[j], (j + 1 == s->as.choose.cols->count) ? "" : ",");
+                    ast_indent(3);
+                    fprintf(stdout, "- %s\n", s->as.choose.cols->items[j]);
                 }
-                fprintf(stdout, "\n");
                 break;
             case STMT_GROUP:
-                fprintf(stdout, "GROUP BY %s KEYS=", s->as.group.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: GROUP\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.group.table);
+                ast_indent(2);
+                fprintf(stdout, "- keys\n");
                 for (j = 0; j < s->as.group.keys->count; j++) {
-                    fprintf(stdout, "%s%s", s->as.group.keys->items[j], (j + 1 == s->as.group.keys->count) ? "" : ",");
+                    ast_indent(3);
+                    fprintf(stdout, "- %s\n", s->as.group.keys->items[j]);
                 }
-                fprintf(stdout, " AGG=%s(%s)\n", s->as.group.agg, s->as.group.value_col);
+                ast_indent(2);
+                fprintf(stdout, "- agg: %s\n", s->as.group.agg);
+                ast_indent(2);
+                fprintf(stdout, "- value_col: %s\n", s->as.group.value_col);
                 break;
             case STMT_ORDER:
-                fprintf(stdout, "ORDER BY %s KEYS=", s->as.order.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: ORDER\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.order.table);
+                ast_indent(2);
+                fprintf(stdout, "- keys\n");
                 for (j = 0; j < s->as.order.specs->count; j++) {
-                    fprintf(stdout, "%s %s%s",
+                    ast_indent(3);
+                    fprintf(stdout, "- %s (%s)\n",
                         s->as.order.specs->items[j].column,
-                        s->as.order.specs->items[j].descending ? "DESC" : "ASC",
-                        (j + 1 == s->as.order.specs->count) ? "" : ",");
+                        s->as.order.specs->items[j].descending ? "DESC" : "ASC");
                 }
-                fprintf(stdout, "\n");
                 break;
             case STMT_SHOW_TABLE:
-                fprintf(stdout, "SHOW TABLE %s\n", s->as.show_table.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_TABLE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.show_table.table);
                 break;
             case STMT_SHOW_FIRST:
-                fprintf(stdout, "SHOW FIRST %s %d\n", s->as.show_n.table, s->as.show_n.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_FIRST\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.show_n.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.show_n.n);
                 break;
             case STMT_SHOW_LAST:
-                fprintf(stdout, "SHOW LAST %s %d\n", s->as.show_n.table, s->as.show_n.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SHOW_LAST\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.show_n.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.show_n.n);
                 break;
             case STMT_SUMMARIZE:
-                fprintf(stdout, "SUMMARIZE %s\n", s->as.summarize.table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SUMMARIZE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.summarize.table);
                 break;
             case STMT_RENAME:
-                fprintf(stdout, "RENAME COLUMN %s %s=%s\n", s->as.rename.table, s->as.rename.old_name, s->as.rename.new_name);
+                ast_indent(2);
+                fprintf(stdout, "- kind: RENAME\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.rename.table);
+                ast_indent(2);
+                fprintf(stdout, "- old_name: %s\n", s->as.rename.old_name);
+                ast_indent(2);
+                fprintf(stdout, "- new_name: %s\n", s->as.rename.new_name);
                 break;
             case STMT_REMOVE:
-                fprintf(stdout, "REMOVE COLUMN %s %s\n", s->as.remove.table, s->as.remove.column);
+                ast_indent(2);
+                fprintf(stdout, "- kind: REMOVE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.remove.table);
+                ast_indent(2);
+                fprintf(stdout, "- column: %s\n", s->as.remove.column);
                 break;
             case STMT_SAVE:
-                fprintf(stdout, "SAVE TO FILE %s '%s'\n", s->as.save.table, s->as.save.file);
+                ast_indent(2);
+                fprintf(stdout, "- kind: SAVE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.save.table);
+                ast_indent(2);
+                fprintf(stdout, "- file: %s\n", s->as.save.file);
                 break;
             case STMT_JOIN:
-                fprintf(stdout, "JOIN %s WITH %s ON %s.%s=%s.%s AS %s\n",
-                    s->as.join.left_table,
-                    s->as.join.right_table,
-                    s->as.join.left_on_table,
-                    s->as.join.left_on_col,
-                    s->as.join.right_on_table,
-                    s->as.join.right_on_col,
-                    s->as.join.out_table);
+                ast_indent(2);
+                fprintf(stdout, "- kind: JOIN\n");
+                ast_indent(2);
+                fprintf(stdout, "- left_table: %s\n", s->as.join.left_table);
+                ast_indent(2);
+                fprintf(stdout, "- right_table: %s\n", s->as.join.right_table);
+                ast_indent(2);
+                fprintf(stdout, "- left_on: %s.%s\n", s->as.join.left_on_table, s->as.join.left_on_col);
+                ast_indent(2);
+                fprintf(stdout, "- right_on: %s.%s\n", s->as.join.right_on_table, s->as.join.right_on_col);
+                ast_indent(2);
+                fprintf(stdout, "- out_table: %s\n", s->as.join.out_table);
                 break;
             case STMT_LIMIT:
-                fprintf(stdout, "LIMIT %s %d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: LIMIT\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.limit_or_offset.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.limit_or_offset.n);
                 break;
             case STMT_OFFSET:
-                fprintf(stdout, "OFFSET %s %d\n", s->as.limit_or_offset.table, s->as.limit_or_offset.n);
+                ast_indent(2);
+                fprintf(stdout, "- kind: OFFSET\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.limit_or_offset.table);
+                ast_indent(2);
+                fprintf(stdout, "- n: %d\n", s->as.limit_or_offset.n);
                 break;
             case STMT_COMPUTE:
-                fprintf(stdout, "COMPUTE %s %s=%s.%s%s%s\n",
-                    s->as.compute.table,
-                    s->as.compute.new_col,
-                    s->as.compute.src_table,
-                    s->as.compute.src_col,
-                    s->as.compute.op,
-                    s->as.compute.number);
+                ast_indent(2);
+                fprintf(stdout, "- kind: COMPUTE\n");
+                ast_indent(2);
+                fprintf(stdout, "- table: %s\n", s->as.compute.table);
+                ast_indent(2);
+                fprintf(stdout, "- new_col: %s\n", s->as.compute.new_col);
+                ast_indent(2);
+                fprintf(stdout, "- src: %s.%s\n", s->as.compute.src_table, s->as.compute.src_col);
+                ast_indent(2);
+                fprintf(stdout, "- op: %s\n", s->as.compute.op);
+                ast_indent(2);
+                fprintf(stdout, "- number: %s\n", s->as.compute.number);
                 break;
             default:
-                fprintf(stdout, "<unknown statement>\n");
+                ast_indent(2);
+                fprintf(stdout, "- kind: <unknown statement>\n");
                 break;
         }
     }
@@ -1282,7 +1425,7 @@ static void cleanup_program(void)
 
 
 /* Line 189 of yacc.c  */
-#line 1286 "datascript.tab.c"
+#line 1429 "datascript.tab.c"
 
 /* Enabling traces.  */
 #ifndef YYDEBUG
@@ -1374,7 +1517,7 @@ typedef union YYSTYPE
 {
 
 /* Line 214 of yacc.c  */
-#line 1215 "datascript.y"
+#line 1358 "datascript.y"
 
     char* str;
     StrList* slist;
@@ -1385,7 +1528,7 @@ typedef union YYSTYPE
 
 
 /* Line 214 of yacc.c  */
-#line 1389 "datascript.tab.c"
+#line 1532 "datascript.tab.c"
 } YYSTYPE;
 # define YYSTYPE_IS_TRIVIAL 1
 # define yystype YYSTYPE /* obsolescent; will be withdrawn */
@@ -1397,7 +1540,7 @@ typedef union YYSTYPE
 
 
 /* Line 264 of yacc.c  */
-#line 1401 "datascript.tab.c"
+#line 1544 "datascript.tab.c"
 
 #ifdef short
 # undef short
@@ -1706,11 +1849,11 @@ static const yytype_int8 yyrhs[] =
 /* YYRLINE[YYN] -- source line where rule number YYN was defined.  */
 static const yytype_uint16 yyrline[] =
 {
-       0,  1251,  1251,  1253,  1257,  1258,  1262,  1267,  1271,  1276,
-    1281,  1286,  1291,  1296,  1301,  1306,  1311,  1316,  1321,  1326,
-    1331,  1336,  1344,  1349,  1357,  1362,  1367,  1372,  1380,  1384,
-    1388,  1392,  1396,  1403,  1408,  1416,  1417,  1418,  1419,  1420,
-    1421,  1425,  1426,  1427,  1428,  1429,  1433,  1434,  1435,  1436
+       0,  1394,  1394,  1396,  1400,  1401,  1405,  1410,  1414,  1419,
+    1424,  1429,  1434,  1439,  1444,  1449,  1454,  1459,  1464,  1469,
+    1474,  1479,  1487,  1492,  1500,  1505,  1510,  1515,  1523,  1527,
+    1531,  1535,  1539,  1546,  1551,  1559,  1560,  1561,  1562,  1563,
+    1564,  1568,  1569,  1570,  1571,  1572,  1576,  1577,  1578,  1579
 };
 #endif
 
@@ -2689,14 +2832,14 @@ yyreduce:
         case 5:
 
 /* Line 1455 of yacc.c  */
-#line 1258 "datascript.y"
+#line 1401 "datascript.y"
     { append_stmt((yyvsp[(1) - (2)].stmt)); ;}
     break;
 
   case 6:
 
 /* Line 1455 of yacc.c  */
-#line 1263 "datascript.y"
+#line 1406 "datascript.y"
     {
           (yyval.stmt) = make_stmt_load((yyvsp[(5) - (5)].str), (yyvsp[(3) - (5)].str));
           free((yyvsp[(3) - (5)].str)); free((yyvsp[(5) - (5)].str));
@@ -2706,7 +2849,7 @@ yyreduce:
   case 7:
 
 /* Line 1455 of yacc.c  */
-#line 1268 "datascript.y"
+#line 1411 "datascript.y"
     {
           (yyval.stmt) = make_stmt_show_filter((yyvsp[(4) - (4)].expr));
       ;}
@@ -2715,7 +2858,7 @@ yyreduce:
   case 8:
 
 /* Line 1455 of yacc.c  */
-#line 1272 "datascript.y"
+#line 1415 "datascript.y"
     {
           (yyval.stmt) = make_stmt_choose((yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].slist));
           free((yyvsp[(3) - (4)].str));
@@ -2725,7 +2868,7 @@ yyreduce:
   case 9:
 
 /* Line 1455 of yacc.c  */
-#line 1277 "datascript.y"
+#line 1420 "datascript.y"
     {
           (yyval.stmt) = make_stmt_group((yyvsp[(3) - (7)].str), (yyvsp[(5) - (7)].slist), (yyvsp[(6) - (7)].str), (yyvsp[(7) - (7)].str));
           free((yyvsp[(3) - (7)].str)); free((yyvsp[(6) - (7)].str)); free((yyvsp[(7) - (7)].str));
@@ -2735,7 +2878,7 @@ yyreduce:
   case 10:
 
 /* Line 1455 of yacc.c  */
-#line 1282 "datascript.y"
+#line 1425 "datascript.y"
     {
           (yyval.stmt) = make_stmt_order((yyvsp[(3) - (5)].str), (yyvsp[(5) - (5)].olist));
           free((yyvsp[(3) - (5)].str));
@@ -2745,7 +2888,7 @@ yyreduce:
   case 11:
 
 /* Line 1455 of yacc.c  */
-#line 1287 "datascript.y"
+#line 1430 "datascript.y"
     {
           (yyval.stmt) = make_stmt_show_table((yyvsp[(3) - (3)].str));
           free((yyvsp[(3) - (3)].str));
@@ -2755,7 +2898,7 @@ yyreduce:
   case 12:
 
 /* Line 1455 of yacc.c  */
-#line 1292 "datascript.y"
+#line 1435 "datascript.y"
     {
           (yyval.stmt) = make_stmt_show_first((yyvsp[(3) - (4)].str), atoi((yyvsp[(4) - (4)].str)));
           free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
@@ -2765,7 +2908,7 @@ yyreduce:
   case 13:
 
 /* Line 1455 of yacc.c  */
-#line 1297 "datascript.y"
+#line 1440 "datascript.y"
     {
           (yyval.stmt) = make_stmt_show_last((yyvsp[(3) - (4)].str), atoi((yyvsp[(4) - (4)].str)));
           free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
@@ -2775,7 +2918,7 @@ yyreduce:
   case 14:
 
 /* Line 1455 of yacc.c  */
-#line 1302 "datascript.y"
+#line 1445 "datascript.y"
     {
           (yyval.stmt) = make_stmt_summarize((yyvsp[(2) - (2)].str));
           free((yyvsp[(2) - (2)].str));
@@ -2785,7 +2928,7 @@ yyreduce:
   case 15:
 
 /* Line 1455 of yacc.c  */
-#line 1307 "datascript.y"
+#line 1450 "datascript.y"
     {
           (yyval.stmt) = make_stmt_rename((yyvsp[(3) - (6)].str), (yyvsp[(4) - (6)].str), (yyvsp[(6) - (6)].str));
           free((yyvsp[(3) - (6)].str)); free((yyvsp[(4) - (6)].str)); free((yyvsp[(6) - (6)].str));
@@ -2795,7 +2938,7 @@ yyreduce:
   case 16:
 
 /* Line 1455 of yacc.c  */
-#line 1312 "datascript.y"
+#line 1455 "datascript.y"
     {
           (yyval.stmt) = make_stmt_remove((yyvsp[(3) - (4)].str), (yyvsp[(4) - (4)].str));
           free((yyvsp[(3) - (4)].str)); free((yyvsp[(4) - (4)].str));
@@ -2805,7 +2948,7 @@ yyreduce:
   case 17:
 
 /* Line 1455 of yacc.c  */
-#line 1317 "datascript.y"
+#line 1460 "datascript.y"
     {
           (yyval.stmt) = make_stmt_save((yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str));
           free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
@@ -2815,7 +2958,7 @@ yyreduce:
   case 18:
 
 /* Line 1455 of yacc.c  */
-#line 1322 "datascript.y"
+#line 1465 "datascript.y"
     {
           (yyval.stmt) = make_stmt_join((yyvsp[(2) - (14)].str), (yyvsp[(4) - (14)].str), (yyvsp[(6) - (14)].str), (yyvsp[(8) - (14)].str), (yyvsp[(10) - (14)].str), (yyvsp[(12) - (14)].str), (yyvsp[(14) - (14)].str));
           free((yyvsp[(2) - (14)].str)); free((yyvsp[(4) - (14)].str)); free((yyvsp[(6) - (14)].str)); free((yyvsp[(8) - (14)].str)); free((yyvsp[(10) - (14)].str)); free((yyvsp[(12) - (14)].str)); free((yyvsp[(14) - (14)].str));
@@ -2825,7 +2968,7 @@ yyreduce:
   case 19:
 
 /* Line 1455 of yacc.c  */
-#line 1327 "datascript.y"
+#line 1470 "datascript.y"
     {
           (yyval.stmt) = make_stmt_limit((yyvsp[(2) - (3)].str), atoi((yyvsp[(3) - (3)].str)));
           free((yyvsp[(2) - (3)].str)); free((yyvsp[(3) - (3)].str));
@@ -2835,7 +2978,7 @@ yyreduce:
   case 20:
 
 /* Line 1455 of yacc.c  */
-#line 1332 "datascript.y"
+#line 1475 "datascript.y"
     {
           (yyval.stmt) = make_stmt_offset((yyvsp[(2) - (3)].str), atoi((yyvsp[(3) - (3)].str)));
           free((yyvsp[(2) - (3)].str)); free((yyvsp[(3) - (3)].str));
@@ -2845,7 +2988,7 @@ yyreduce:
   case 21:
 
 /* Line 1455 of yacc.c  */
-#line 1337 "datascript.y"
+#line 1480 "datascript.y"
     {
           (yyval.stmt) = make_stmt_compute((yyvsp[(2) - (9)].str), (yyvsp[(3) - (9)].str), (yyvsp[(5) - (9)].str), (yyvsp[(7) - (9)].str), (yyvsp[(8) - (9)].str), (yyvsp[(9) - (9)].str));
           free((yyvsp[(2) - (9)].str)); free((yyvsp[(3) - (9)].str)); free((yyvsp[(5) - (9)].str)); free((yyvsp[(7) - (9)].str)); free((yyvsp[(8) - (9)].str)); free((yyvsp[(9) - (9)].str));
@@ -2855,7 +2998,7 @@ yyreduce:
   case 22:
 
 /* Line 1455 of yacc.c  */
-#line 1345 "datascript.y"
+#line 1488 "datascript.y"
     {
           (yyval.slist) = make_str_list((yyvsp[(1) - (1)].str));
           free((yyvsp[(1) - (1)].str));
@@ -2865,7 +3008,7 @@ yyreduce:
   case 23:
 
 /* Line 1455 of yacc.c  */
-#line 1350 "datascript.y"
+#line 1493 "datascript.y"
     {
           (yyval.slist) = append_str_list((yyvsp[(1) - (3)].slist), (yyvsp[(3) - (3)].str));
           free((yyvsp[(3) - (3)].str));
@@ -2875,7 +3018,7 @@ yyreduce:
   case 24:
 
 /* Line 1455 of yacc.c  */
-#line 1358 "datascript.y"
+#line 1501 "datascript.y"
     {
           (yyval.olist) = make_order_spec_list((yyvsp[(1) - (1)].str), 0);
           free((yyvsp[(1) - (1)].str));
@@ -2885,7 +3028,7 @@ yyreduce:
   case 25:
 
 /* Line 1455 of yacc.c  */
-#line 1363 "datascript.y"
+#line 1506 "datascript.y"
     {
           (yyval.olist) = make_order_spec_list((yyvsp[(1) - (2)].str), 1);
           free((yyvsp[(1) - (2)].str));
@@ -2895,7 +3038,7 @@ yyreduce:
   case 26:
 
 /* Line 1455 of yacc.c  */
-#line 1368 "datascript.y"
+#line 1511 "datascript.y"
     {
           (yyval.olist) = append_order_spec((yyvsp[(1) - (3)].olist), (yyvsp[(3) - (3)].str), 0);
           free((yyvsp[(3) - (3)].str));
@@ -2905,7 +3048,7 @@ yyreduce:
   case 27:
 
 /* Line 1455 of yacc.c  */
-#line 1373 "datascript.y"
+#line 1516 "datascript.y"
     {
           (yyval.olist) = append_order_spec((yyvsp[(1) - (4)].olist), (yyvsp[(3) - (4)].str), 1);
           free((yyvsp[(3) - (4)].str));
@@ -2915,7 +3058,7 @@ yyreduce:
   case 28:
 
 /* Line 1455 of yacc.c  */
-#line 1381 "datascript.y"
+#line 1524 "datascript.y"
     {
           (yyval.expr) = (yyvsp[(1) - (1)].expr);
       ;}
@@ -2924,7 +3067,7 @@ yyreduce:
   case 29:
 
 /* Line 1455 of yacc.c  */
-#line 1385 "datascript.y"
+#line 1528 "datascript.y"
     {
           (yyval.expr) = (yyvsp[(2) - (3)].expr);
       ;}
@@ -2933,7 +3076,7 @@ yyreduce:
   case 30:
 
 /* Line 1455 of yacc.c  */
-#line 1389 "datascript.y"
+#line 1532 "datascript.y"
     {
           (yyval.expr) = make_expr_bin(EXPR_AND, (yyvsp[(1) - (3)].expr), (yyvsp[(3) - (3)].expr));
       ;}
@@ -2942,7 +3085,7 @@ yyreduce:
   case 31:
 
 /* Line 1455 of yacc.c  */
-#line 1393 "datascript.y"
+#line 1536 "datascript.y"
     {
           (yyval.expr) = make_expr_bin(EXPR_OR, (yyvsp[(1) - (3)].expr), (yyvsp[(3) - (3)].expr));
       ;}
@@ -2951,7 +3094,7 @@ yyreduce:
   case 32:
 
 /* Line 1455 of yacc.c  */
-#line 1397 "datascript.y"
+#line 1540 "datascript.y"
     {
           (yyval.expr) = make_expr_not((yyvsp[(2) - (2)].expr));
       ;}
@@ -2960,7 +3103,7 @@ yyreduce:
   case 33:
 
 /* Line 1455 of yacc.c  */
-#line 1404 "datascript.y"
+#line 1547 "datascript.y"
     {
           (yyval.expr) = make_expr_compare((yyvsp[(1) - (5)].str), (yyvsp[(3) - (5)].str), (yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str), 0);
           free((yyvsp[(1) - (5)].str)); free((yyvsp[(3) - (5)].str)); free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
@@ -2970,7 +3113,7 @@ yyreduce:
   case 34:
 
 /* Line 1455 of yacc.c  */
-#line 1409 "datascript.y"
+#line 1552 "datascript.y"
     {
           (yyval.expr) = make_expr_compare((yyvsp[(1) - (5)].str), (yyvsp[(3) - (5)].str), (yyvsp[(4) - (5)].str), (yyvsp[(5) - (5)].str), 1);
           free((yyvsp[(1) - (5)].str)); free((yyvsp[(3) - (5)].str)); free((yyvsp[(4) - (5)].str)); free((yyvsp[(5) - (5)].str));
@@ -2980,112 +3123,112 @@ yyreduce:
   case 35:
 
 /* Line 1455 of yacc.c  */
-#line 1416 "datascript.y"
+#line 1559 "datascript.y"
     { (yyval.str) = xstrdup(">"); ;}
     break;
 
   case 36:
 
 /* Line 1455 of yacc.c  */
-#line 1417 "datascript.y"
+#line 1560 "datascript.y"
     { (yyval.str) = xstrdup("<"); ;}
     break;
 
   case 37:
 
 /* Line 1455 of yacc.c  */
-#line 1418 "datascript.y"
+#line 1561 "datascript.y"
     { (yyval.str) = xstrdup(">="); ;}
     break;
 
   case 38:
 
 /* Line 1455 of yacc.c  */
-#line 1419 "datascript.y"
+#line 1562 "datascript.y"
     { (yyval.str) = xstrdup("<="); ;}
     break;
 
   case 39:
 
 /* Line 1455 of yacc.c  */
-#line 1420 "datascript.y"
+#line 1563 "datascript.y"
     { (yyval.str) = xstrdup("!="); ;}
     break;
 
   case 40:
 
 /* Line 1455 of yacc.c  */
-#line 1421 "datascript.y"
+#line 1564 "datascript.y"
     { (yyval.str) = xstrdup("=="); ;}
     break;
 
   case 41:
 
 /* Line 1455 of yacc.c  */
-#line 1425 "datascript.y"
+#line 1568 "datascript.y"
     { (yyval.str) = xstrdup("sum"); ;}
     break;
 
   case 42:
 
 /* Line 1455 of yacc.c  */
-#line 1426 "datascript.y"
+#line 1569 "datascript.y"
     { (yyval.str) = xstrdup("count"); ;}
     break;
 
   case 43:
 
 /* Line 1455 of yacc.c  */
-#line 1427 "datascript.y"
+#line 1570 "datascript.y"
     { (yyval.str) = xstrdup("avg"); ;}
     break;
 
   case 44:
 
 /* Line 1455 of yacc.c  */
-#line 1428 "datascript.y"
+#line 1571 "datascript.y"
     { (yyval.str) = xstrdup("min"); ;}
     break;
 
   case 45:
 
 /* Line 1455 of yacc.c  */
-#line 1429 "datascript.y"
+#line 1572 "datascript.y"
     { (yyval.str) = xstrdup("max"); ;}
     break;
 
   case 46:
 
 /* Line 1455 of yacc.c  */
-#line 1433 "datascript.y"
+#line 1576 "datascript.y"
     { (yyval.str) = xstrdup("+"); ;}
     break;
 
   case 47:
 
 /* Line 1455 of yacc.c  */
-#line 1434 "datascript.y"
+#line 1577 "datascript.y"
     { (yyval.str) = xstrdup("-"); ;}
     break;
 
   case 48:
 
 /* Line 1455 of yacc.c  */
-#line 1435 "datascript.y"
+#line 1578 "datascript.y"
     { (yyval.str) = xstrdup("*"); ;}
     break;
 
   case 49:
 
 /* Line 1455 of yacc.c  */
-#line 1436 "datascript.y"
+#line 1579 "datascript.y"
     { (yyval.str) = xstrdup("/"); ;}
     break;
 
 
 
 /* Line 1455 of yacc.c  */
-#line 3089 "datascript.tab.c"
+#line 3232 "datascript.tab.c"
       default: break;
     }
   YY_SYMBOL_PRINT ("-> $$ =", yyr1[yyn], &yyval, &yyloc);
@@ -3297,7 +3440,7 @@ yyreturn:
 
 
 /* Line 1675 of yacc.c  */
-#line 1439 "datascript.y"
+#line 1582 "datascript.y"
 
 
 void yyerror(const char *s)

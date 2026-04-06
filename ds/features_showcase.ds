@@ -1,0 +1,12 @@
+LOAD FILE "data/token_table.csv" AS tok
+SHOW ROWS WHERE tok.line_number >= 3 AND tok.line_number <= 10
+CHOOSE COLUMNS tok token_type,lexeme,line_number
+GROUP BY tok BY token_type COUNT line_number
+ORDER BY tok BY line_number DESC
+COMPUTE tok weight = tok.line_number * 2
+SHOW FIRST tok 5
+SHOW LAST tok 3
+LIMIT tok 6
+OFFSET tok 2
+SUMMARIZE tok
+SAVE TO FILE tok "data/token_table_from_ds.csv"

@@ -1,7 +1,0 @@
-id,region,amount,city,discounted
-2,West,80,SF,72.0
-6,South,110,AUS,99.0
-4,North,50,SEA,45.0
-1,East,120,LA,108.0
-5,East,150,BOS,135.0
-3,East,200,NY,180.0

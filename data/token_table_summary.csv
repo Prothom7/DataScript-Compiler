@@ -1,0 +1,4 @@
+column,count,min,max,avg
+token_type,11,N/A,N/A,N/A
+lexeme,2,0.0,42.0,21.0
+line_number,11,1.0,3.0,2.090909090909091

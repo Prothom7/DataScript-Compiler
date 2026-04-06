@@ -1,0 +1,6 @@
+error_type,line_number,description
+Lexical,2,Unexpected character '@'
+Syntax,7,Missing closing parenthesis in if condition
+Semantic,12,Type mismatch: assigning string to int variable
+Semantic,18,Use of undeclared variable 'tempVal'
+Syntax,21,Unexpected token 'else' without matching if

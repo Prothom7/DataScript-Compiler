@@ -1,3 +1,0 @@
-LOAD FILE "sales.csv" AS s
-SHOW ROWS WHERE s.amount >= 10
-SHOW ROWS WHERE s.amount == "high"
